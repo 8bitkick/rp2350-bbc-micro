@@ -82,6 +82,15 @@ static_assert(k_beebjit_panel_row_end == BOARD_DISPLAY_ROW_END,
 static uint32_t s_fb[k_beebjit_panel_rows][k_beebjit_panel_row_words];
 static const uint16_t* s_row_table[BOARD_DISPLAY_HEIGHT + 1];
 static struct beebjit_panel s_panel;
+#if WITH_BOOT_FILE_SELECTOR && PRESTO_BEEBJIT_WIRE
+uint32_t *machine_status_framebuffer(bool active) {
+  // Called at a stopped producer boundary. Sync waits until all queued drawing
+  // has completed before the menu borrows the existing SRAM scanlines.
+  if (active) beebjit_wire_sync();
+  return &s_fb[0][0];
+}
+#endif
+
 
 #if PRESTO_BEEBJIT_PANEL_PIO
 /* ---- 640 -> 480 on PIO0 ----
@@ -379,9 +388,12 @@ static void __not_in_flash_func(wire_wait_hook)(int is_end) {
 }
 #endif
 
+static uint64_t s_status_pause_us;
+void machine_status_resumed(uint64_t elapsed_us) { s_status_pause_us += elapsed_us; }
+
 uint64_t
 beebjit_host_time_us(void) {
-  return (time_us_64() + s_turbo_time_us);
+  return (time_us_64() + s_turbo_time_us - s_status_pause_us);
 }
 
 static void
@@ -527,7 +539,7 @@ presto_beebjit_disc_ram(void) {
   if ((board_psram() == NULL) || (size < (8u << 20))) {
     return NULL;
   }
-  return (board_psram() + size - PRESTO_DISC_RAM_SIZE);
+  return (board_psram() + size - BOARD_STATUS_BYTES - PRESTO_DISC_RAM_SIZE);
 }
 
 void*
@@ -550,7 +562,7 @@ beebjit_host_big_region(uint8_t** p_base) {
     return size;
   }
   *p_base = (uint8_t*) PRESTO_JIT_REGION_END;
-  return (size - (PRESTO_JIT_REGION_END - PRESTO_JIT_REGION_START) -
+  return (size - BOARD_STATUS_BYTES - (PRESTO_JIT_REGION_END - PRESTO_JIT_REGION_START) -
           PRESTO_DISC_RAM_SIZE);
 }
 
@@ -875,6 +887,7 @@ bool machine_view_open(int rows, int *row_words, int *display_rows) { (void) row
 uint32_t *machine_view_buffer(void) { return NULL; }
 void machine_view_release(void) {}
 void machine_view_map(int display_row, int row) { (void) display_row; (void) row; }
+bool machine_view_owns_touch(void) { return false; }
 bool machine_view_shown(void) { return false; }
 void machine_view_set(bool shown) { (void) shown; }
 uint32_t machine_view_taps(void) { return 0; }
