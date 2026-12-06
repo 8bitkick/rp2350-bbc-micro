@@ -6,6 +6,7 @@
 
 // Sets up the panel (presto_lcd.c) on its framebuffer: 256 rows, one per
 // BBC scanline, stretched to the panel's 480.
+uint32_t *panel_status_buffer(void);
 void panel_lcd_init(void);
 // Core 0, each frame: a tap on the panel swaps the machine's picture and the app's screen (app_api.h)
 void panel_view_poll(void);

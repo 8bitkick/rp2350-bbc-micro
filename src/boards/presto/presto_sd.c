@@ -15,6 +15,7 @@
 #include "diskio.h"
 #include "board.h"
 #include "drive.h"
+#include "sd_persist.h"
 
 #define SD_SPI      spi0
 #define SD_SCK      34
@@ -191,6 +192,23 @@ static bool is_disc_name(const char *name) {
     return dot && (!strcasecmp(dot, ".ssd") || !strcasecmp(dot, ".dsd"));
 }
 
+// Show an interrupted save's backup under its original name, so it remains
+// selectable from the touchscreen. The loader restores it before opening it.
+static bool listed_disc(FILINFO *info) {
+    if(info->fattrib & AM_DIR)return false;
+#if MACHINE_MASTER || MACHINE_BEEB
+    size_t n=strlen(info->fname);
+    const char *suffix=".presto-bak";
+    size_t tail=strlen(suffix);
+    if(n>tail && n-tail<=71 && !strcasecmp(info->fname+n-tail,suffix)) {
+        info->fname[n-tail]=0;
+        FILINFO original;
+        if(f_stat(info->fname,&original)!=FR_NO_FILE)return false;
+    }
+#endif
+    return is_disc_name(info->fname);
+}
+
 int board_sd_each_disc(void (*fn)(const char *name, uint32_t size, void *ctx), void *ctx) {
     if (!mount()) return -1;
     DIR dir;
@@ -198,7 +216,7 @@ int board_sd_each_disc(void (*fn)(const char *name, uint32_t size, void *ctx), v
     int n = 0;
     if (f_opendir(&dir, "") == FR_OK) {
         while (f_readdir(&dir, &info) == FR_OK && info.fname[0]) {
-            if (info.fattrib & AM_DIR || !is_disc_name(info.fname)) continue;
+            if (!listed_disc(&info)) continue;
             fn(info.fname, (uint32_t) info.fsize, ctx);
             n++;
         }
@@ -220,7 +238,7 @@ void *board_sd_discs_begin(void) {
 bool board_sd_discs_next(void *it, char *name, uint32_t name_size, uint32_t *size) {
     FILINFO info;
     while (it && f_readdir(it, &info) == FR_OK && info.fname[0]) {
-        if (info.fattrib & AM_DIR || !is_disc_name(info.fname)) continue;
+        if (!listed_disc(&info)) continue;
         snprintf(name, name_size, "%s", info.fname);
         *size = (uint32_t) info.fsize;
         return true;
@@ -252,7 +270,7 @@ static bool find_disc(const char *want, char *found, size_t found_size) {
     if (f_opendir(&dir, "") != FR_OK) return false;
     size_t wl = strlen(want);
     while (!ok && f_readdir(&dir, &info) == FR_OK && info.fname[0]) {
-        if (info.fattrib & AM_DIR || !is_disc_name(info.fname)) continue;
+        if (!listed_disc(&info)) continue;
         size_t fl = strlen(info.fname);
         if (!strcasecmp(info.fname, want) || (fl == wl + 4 && !strncasecmp(info.fname, want, wl))) {
             snprintf(found, found_size, "%s", info.fname);
@@ -265,7 +283,10 @@ static bool find_disc(const char *want, char *found, size_t found_size) {
 
 static bool safe_disc_name(const char *name);
 
+#include "sd_checkpoint.inc"
+
 bool board_sd_load_disc(const char *want) {
+    if (!sd_persist_sync()) return false;
     uint8_t *ram = drive0_staging();
     if (!ram) {
         printf("DISC no PSRAM\n");
@@ -276,10 +297,17 @@ bool board_sd_load_disc(const char *want) {
         return false;
     }
     char name[FF_MAX_LFN + 1];
+#if MACHINE_MASTER || MACHINE_BEEB
+    // Recover an interrupted replacement when an exact SSD filename is requested.
+    if (safe_disc_name(want) && strlen(want)<=71) sd_recover(want);
+#endif
     if (!find_disc(want, name, sizeof(name))) {
         printf("DISC not found: %s\n", want);
         return false;
     }
+    #if MACHINE_MASTER || MACHINE_BEEB
+    if(strlen(name)<=71 && !sd_recover(name))return false;
+    #endif
     FIL f;
     if (f_open(&f, name, FA_READ) != FR_OK) {
         printf("DISC can't open %s\n", name);
@@ -298,6 +326,7 @@ bool board_sd_load_disc(const char *want) {
         printf("DISC read failed: %s\n", name);
         return false;
     }
+    if (safe_disc_name(name)) sd_persist_attach(name, ram, size);
     printf("DISC loaded %s (%u bytes)\n", name, (uint) size);
     return true;
 }

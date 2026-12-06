@@ -123,6 +123,13 @@ bool machine_drive_sector(int track, int sector, uint8_t *out)
     return disc_read_sector(&s_disc, 0, track, sector, out) != 0;
 }
 
+int machine_sd_sector(int track,int sector,uint8_t *out)
+{
+    if(track<0 || track>=DISC_TRACKS || sector<0 || sector>=10)return -1;
+    if(!s_disc.dirty[0][track])return 0;
+    return disc_read_sector(&s_disc,0,track,sector,out)?1:-1;
+}
+
 void machine_drive_clean(void)
 {
     memset(s_disc.dirty, 0, sizeof s_disc.dirty);

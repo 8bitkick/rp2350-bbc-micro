@@ -21,6 +21,10 @@
 #include "machine_if.h"
 #include "app.h"
 #include "drive.h"
+#include "sd_persist.h"
+#if BEEBJIT_BANK_PROFILE
+#include "bank_profile.h"
+#endif
 #include "mem.h"
 #include "system.h"
 #include "board.h"
@@ -87,44 +91,79 @@ static bool flag(const char *args, bool now) {
 
 #define KEYQ 64
 #define KEY_BREAK 0x80
+#define KEY_TOUCH_HOLD 0x200
+#if MACHINE_BEEB
+#define TOUCH_HOLD_FRAMES 10
+#else
+#define TOUCH_HOLD_FRAMES 5
+#endif
 static uint16_t s_keyq[KEYQ];
 static uint8_t s_keyq_head, s_keyq_tail;
 
-static void queue_key(bool down, unsigned code) {
+static void queue_key(bool down, unsigned code, bool touch_hold) {
     uint8_t next = (uint8_t) ((s_keyq_head + 1) % KEYQ);
     if (next == s_keyq_tail || (code > 0x7f && code != KEY_BREAK)) return;
-    s_keyq[s_keyq_head] = (uint16_t) (code | (down ? 0x100 : 0));
+    s_keyq[s_keyq_head] = (uint16_t) (code | (down ? 0x100 : 0) |
+        (touch_hold && code != KEY_BREAK ? KEY_TOUCH_HOLD : 0));
     s_keyq_head = next;
 }
 
 void api_frame(void) {
-    // a key stays down for 3 frames, and up for 2 before anything else goes down (or the MOS
-    // misses the gap between two presses of the same key)
+    // Ordinary keys stay down for 3 frames. Touchscreen taps use each
+    // machine's tested duration to span slow game keyboard polls. Keep the
+    // duration on each queued press.
     static uint32_t frames, last_down, last_up;
+    static unsigned hold_frames = 3;
+    const unsigned release_frames = 2;
     frames++;
     while (s_keyq_head != s_keyq_tail) {
         uint16_t e = s_keyq[s_keyq_tail];
         bool down = e & 0x100;
-        if (frames - last_down < 3 || (down && frames - last_up < 2)) break;
-        s_keyq_tail = (uint8_t) ((s_keyq_tail + 1) % KEYQ);
         unsigned code = e & 0xff;
+
+        unsigned effective_hold=hold_frames;
+        // BBC software may scan directly or use MOS. End a touch tap after
+        // its matrix position was selected while down, with a two-frame
+        // minimum for keyboard debounce and a ten-frame unread timeout.
+        // No disc identity or game address is involved; modifiers remain
+        // down until the following key is released.
+#if MACHINE_BEEB
+        if (!down && (e & KEY_TOUCH_HOLD) && code>1 && code!=KEY_BREAK && machine_touch_key_scanned())
+            effective_hold=2;
+#endif
+        if (frames - last_down < effective_hold || (down && frames - last_up < release_frames)) break;
+        s_keyq_tail = (uint8_t) ((s_keyq_tail + 1) % KEYQ);
         if (code == KEY_BREAK) {
             if (down) machine_break();
         } else {
+#if MACHINE_BEEB
+            if (down && (e & KEY_TOUCH_HOLD)) machine_touch_key_begin((int)code);
+            else if (!down && (e & KEY_TOUCH_HOLD)) machine_touch_key_begin(-1);
+#endif
             machine_key((int) code, down);
         }
-        if (down) last_down = frames;
-        else last_up = frames;
+        if (down) {
+            last_down = frames;
+            hold_frames = (e & KEY_TOUCH_HOLD) ? TOUCH_HOLD_FRAMES : 3;
+        }
+        else {
+            last_up = frames;
+#if MACHINE_BEEB
+            // A scan-shortened key-up must release its modifiers in the
+            // same frame, rather than waiting for the unread timeout.
+            hold_frames = 0;
+#endif
+        }
     }
 }
 
 // "d<hex>" / "u<hex>" / "b", space separated: keys down and up by matrix code, b is BREAK
-static void cmd_keys(api_req_t *r) {
-    for (const char *p = r->args; *p;) {
+static void queue_keys(const char *commands, bool touch_hold) {
+    for (const char *p = commands; *p;) {
         while (*p == ' ' || *p == '\n') p++;
         if (*p == 'b') {
-            queue_key(true, KEY_BREAK);
-            queue_key(false, KEY_BREAK);
+            queue_key(true, KEY_BREAK, false);
+            queue_key(false, KEY_BREAK, false);
             p++;
             continue;
         }
@@ -133,9 +172,17 @@ static void cmd_keys(api_req_t *r) {
         char *end;
         unsigned long code = strtoul(p, &end, 16);
         if (end == p) break;
-        queue_key(down, (unsigned) code);
+        queue_key(down, (unsigned) code, touch_hold);
         p = end;
     }
+}
+
+void api_touch_keys(const char *commands) {
+    queue_keys(commands, true);
+}
+
+static void cmd_keys(api_req_t *r) {
+    queue_keys(r->args, false);
     api_reply(r, 200, "{}");
     if (!r->json) printf("KEYS ok\n");
 }
@@ -212,6 +259,16 @@ static void status_json(char *j, size_t size) {
 #if NIMBUS_TEST
     if(n>0 && (size_t)n<size){presto_bluetooth_json(j+n,size-n);n+=(int)strlen(j+n);}
 #endif
+#if MACHINE_BEEB && BEEBJIT_BANK_PROFILE
+    if(n>0 && (size_t)n<size){beeb_bank_profile_json(j+n,size-n);n+=(int)strlen(j+n);}
+#endif
+#if PRESTO_NULA_RUNTIME_DIAG
+    extern void beeb_nula_diag_json(char*,uint32_t);
+    extern void board_nula_perf_json(char*,uint32_t);
+    if(n>0 && (size_t)n<size){beeb_nula_diag_json(j+n,size-n);n+=(int)strlen(j+n);}
+    if(n>0 && (size_t)n<size){board_nula_perf_json(j+n,size-n);n+=(int)strlen(j+n);}
+#endif
+    if(n>0 && (size_t)n<size){sd_persist_json(j+n,size-n);n+=(int)strlen(j+n);}
     if (n > 0 && (size_t) n + 2 <= size) strcpy(j + n, "}");
 }
 
@@ -295,6 +352,12 @@ static void cmd_machine(api_req_t *r) {
         api_error(r, 400, "no such machine (master or beeb)");
         return;
     }
+#if NIMBUS_TEST
+    if (!presto_preferences_flush()) {
+        api_error(r, 500, "couldn't save machine settings");
+        return;
+    }
+#endif
     if (!system_choose(want)) {
         api_error(r, 500, "couldn't save the choice");
         return;
@@ -304,6 +367,7 @@ static void cmd_machine(api_req_t *r) {
         if (!r->json) printf("MACHINE %s (running)\n", want);
         return;
     }
+    if(!sd_persist_sync()){api_error(r,500,"SD save failed; restart cancelled");return;}
     drive0_sync();              // a game saved a moment ago: keep it
     api_reply(r, 200, "{\"restart\":true}");
     printf("MACHINE %s: restarting (asked by %s)\n", want, r->from ? r->from : "USB");
@@ -322,6 +386,7 @@ static void cmd_machine(api_req_t *r) {
 // ---- Discs
 
 static void cmd_eject(api_req_t *r) {
+    if(!sd_persist_sync()){api_error(r,500,"SD save failed; eject cancelled");return;}
     drive0_eject();             // ("DISC built-in")
     api_reply(r, 200, "{}");
 }
@@ -370,6 +435,7 @@ static void cmd_restore(api_req_t *r) {
         api_error(r, 404, "no save disc in this build");
         return;
     }
+    if(!sd_persist_sync()){api_error(r,500,"SD save failed; restore cancelled");return;}
     drive0_restore();           // ("DISC golden disc restored")
     api_reply(r, 200, "{}");
 }
@@ -438,8 +504,14 @@ static void cmd_wifi(api_req_t *r) {
 // USB: "leds [off|screen|test|bright <percent>|locks on|locks off]"; HTTP: any of "on=0|1",
 // "bright=<percent>", "locks=0|1", joined by "&"
 static void cmd_ambient(api_req_t *r) {
+#if NIMBUS_TEST
+    presto_preferences_restore();
+#endif
     if (!r->json) {
         board_leds_command(r->args);
+#if NIMBUS_TEST
+    presto_preferences_changed();
+#endif
         return;
     }
     int on = -1, bright = -1, locks = -1;
@@ -455,6 +527,9 @@ static void cmd_ambient(api_req_t *r) {
         p = amp + 1;
     }
     board_leds_set(on, bright, locks);
+#if NIMBUS_TEST
+    presto_preferences_changed();
+#endif
     cmd_status(r);
 }
 #endif
@@ -464,6 +539,9 @@ static void cmd_ambient(api_req_t *r) {
 #if WITH_SOUND
 // USB: "sound [on|off|vol <percent>]"; HTTP: any of "on=0|1", "vol=<percent>", joined by "&"
 static void cmd_sound(api_req_t *r) {
+#if NIMBUS_TEST
+    presto_preferences_restore();
+#endif
     int on = -1, vol = -1;
     char body[64];
     snprintf(body, sizeof body, "%s", r->args);
@@ -474,6 +552,9 @@ static void cmd_sound(api_req_t *r) {
         else if (!strncmp(p, "off", 3)) on = 0;
         else if (!strncmp(p, "vol ", 4)) vol = atoi(p + 4);
         audio_set(on, vol);
+#if NIMBUS_TEST
+    presto_preferences_changed();
+#endif
         bool o;
         unsigned v;
         audio_get(&o, &v);
@@ -489,6 +570,9 @@ static void cmd_sound(api_req_t *r) {
         p = amp + 1;
     }
     audio_set(on, vol);
+#if NIMBUS_TEST
+    presto_preferences_changed();
+#endif
     cmd_status(r);
 }
 #endif

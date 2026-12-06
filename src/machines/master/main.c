@@ -68,7 +68,7 @@ static void *psram_alloc(size_t size)
 void *machine_psram_alloc(uint32_t size)
 {
     uint32_t need = (size + 31) & ~31u;
-    if ((uint32_t) (s_psram_next - (uint8_t *)0x11000000) + need > 8u * 1024 * 1024) return NULL;
+    if ((uint32_t) (s_psram_next - (uint8_t *)0x11000000) + need > 8u * 1024 * 1024 - BOARD_STATUS_BYTES) return NULL;
     return psram_alloc(size);
 }
 
@@ -89,6 +89,21 @@ static void __no_inline_not_in_flash_func(slow_flash_timing)(void)
 // ---- Core 1: the renderer ----
 
 static volatile uint64_t s_core1_busy_us;
+static volatile bool s_render_started, s_status_request, s_status_ack;
+
+uint32_t *machine_status_framebuffer(bool active)
+{
+    // Boot banner runs before core 1 starts. Runtime calls stop the producer;
+    // core 1 acknowledges only after completing all queued rendering.
+    if (s_render_started) {
+        s_status_request = active;
+        __dmb();
+        __sev();
+        while (s_status_ack != active) { __wfe(); }
+        __dmb();
+    }
+    return panel_status_buffer();
+}
 
 static void __not_in_flash_func(core1_main)(void)
 {
@@ -105,6 +120,11 @@ static void __not_in_flash_func(core1_main)(void)
         ht_beat1++;
 #endif
         if (vs_available(&s_stream) == 0) {
+            if (s_status_ack != s_status_request) {
+                __dmb();
+                s_status_ack = s_status_request;
+                __sev();
+            }
 #if WITH_AMBIENT
             if (board_leds_due()) {
                 uint32_t t0 = time_us_32();
@@ -180,6 +200,8 @@ static uint32_t s_core0_pct, s_core1_pct, s_speed_permille;
 static uint32_t s_frames;
 static bool s_turbo;
 static bool s_turbo_ended;
+static uint64_t s_status_pause_us;
+void machine_status_resumed(uint64_t elapsed_us) { s_status_pause_us += elapsed_us; s_turbo_ended = true; }
 static bool s_hold;             // a program being installed: the machine paused (machine_install_screen)
 static bool s_was_reset;
 static struct machine_hook_io s_hook_io;     // what the app run alongside sees (frame_hook)
@@ -384,6 +406,7 @@ static void run(void)
         sleep_ms(300);      // (a moment at 100%, not the rest of a fixed 3 s)
     }
     multicore_launch_core1(core1_main);
+    s_render_started = true;
 #if HANG_TRAP
     ht_init_core0();
 #endif
@@ -477,7 +500,9 @@ static void run(void)
             // CAPS LOCK and SHIFT LOCK are lit when their IC32 latch bits (6, 7) are low
             board_leds_frame((uint8_t)(((m->ic32 & 0x40) ? 0 : 1) | ((m->ic32 & 0x80) ? 0 : 2)));
 #endif
+            uint64_t paused_before = s_status_pause_us;
             presto_machine_frame();   // may reset the machine (s_was_reset)
+            stat_t += s_status_pause_us - paused_before;
             frame_hook(m);
         }
     }

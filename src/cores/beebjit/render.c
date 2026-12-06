@@ -41,6 +41,15 @@ struct render_struct {
 
   uint8_t logical_to_physical_color[16];
   uint32_t palette[16];
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+  int nula_output_active;
+#endif
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE)
+  uint32_t nula_palette_version;
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+  uint8_t nula_row_tags[80]; /* 0 black, 1 bitmap, bit 1 inverted, 4 teletext */
+#endif
+#endif
   uint32_t render_tables_built;
   struct render_table_2MHz render_table_mode0;
   struct render_table_2MHz render_table_mode1;
@@ -265,6 +274,10 @@ render_power_on_reset(struct render_struct* p_render) {
     render_set_physical_color(p_render, i, 0);
   }
 
+#if BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE
+  /* Reset writes the palette directly: invalidate the consumer's RGB cache. */
+  p_render->nula_palette_version++;
+#endif
   /* Default displayed colors. */
   p_render->palette[0] = 0xff000000;
   p_render->palette[1] = 0xffff0000;
@@ -311,6 +324,12 @@ render_get_stride(struct render_struct* p_render) {
 
 uint32_t
 render_pixel_from_argb(uint32_t argb) {
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+  /* Host bitmap prototype only: preserve physical palette indices. */
+  if ((argb >> 24) == 0xfe) {
+    return (argb & 15) * 0x11111111u;
+  }
+#endif
   if (BEEBJIT_RENDER_PACKED4) {
     uint32_t code = (((argb >> 7) & 1) | ((argb >> 14) & 2) |
                      ((argb >> 21) & 4));
@@ -497,6 +516,10 @@ render_row_mode_flush(struct render_struct* p_render, int32_t new_row_pos) {
   /* Empty: start past the end. */
   p_render->p_row_dirty_start = (p_render->p_buffer + p_render->stride);
   p_render->p_row_dirty_end = p_render->p_buffer;
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+  if (p_render->nula_output_active)
+    memset(p_render->nula_row_tags,0,sizeof p_render->nula_row_tags);
+#endif
   p_render->row_window_pos = new_row_pos;
   p_render->is_row_odd = (p_render->vert_beam_pos & 1);
 }
@@ -671,6 +694,9 @@ render_check_cursor(struct render_struct* p_render,
     /* Invert the color (but not alpha / the unused 4th bit). */
     uint32_t invert = (BEEBJIT_RENDER_PACKED4 ? 0x77777777 : 0x00ffffff);
     for (i = 0; i < k_render_words_per_8_pixels; ++i) {
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+      if(p_render->nula_output_active && !p_render->is_teletext)continue; /* Invert resolved RGB, not the index. */
+#endif
       p_render_pos[i] ^= invert;
       if (p_next_render_pos != NULL) {
         p_next_render_pos[i] ^= invert;
@@ -922,6 +948,9 @@ render_get_display_color(struct render_struct* p_render, uint8_t bits) {
     }
   }
 
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+  if (p_render->nula_output_active) return 0xfe000000u | physical_color;
+#endif
   return pixel;
 }
 
@@ -1339,12 +1368,63 @@ render_set_physical_color(struct render_struct* p_render,
   p_render->render_tables_built = 0;
 }
 
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+/* The producer must drain the render wire and obtain the colour framebuffer
+ * before calling this. Already drawn pixels retain their legacy BGR meaning;
+ * subsequent spans carry palette indices. Menus retain this state. */
+void
+render_nula_enable_indexed(struct render_struct* p_render) {
+  if (p_render->nula_output_active) return;
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE)
+  memset(p_render->nula_row_tags, 4, sizeof p_render->nula_row_tags);
+#endif
+  p_render->nula_output_active = 1;
+  p_render->render_tables_built = 0;
+  p_render->packed_codes_valid = 0;
+}
+
+int
+render_nula_indexed_active(struct render_struct* p_render) {
+  return p_render->nula_output_active;
+}
+#endif
+
 void
 render_set_palette(struct render_struct* p_render,
                    uint8_t index,
                    uint32_t rgba) {
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+  /* Host bridge: finish already-drawn bitmap spans using their old palette.
+   * This is off the per-character path and absent from ordinary builds. */
+  if(p_render->nula_output_active && p_render->palette[index]!=rgba && p_render->is_row_mode &&
+     p_render->row_window_pos>=0){
+    extern void nula_capture_palette_barrier(struct render_struct*, int32_t, uint32_t*, unsigned);
+    int32_t x=p_render->horiz_beam_pos-p_render->horiz_beam_window_start_pos;
+    if(x>0){
+      unsigned words=(unsigned)x/8;
+      if(words>p_render->stride)words=p_render->stride;
+      uint32_t* row=p_render->p_buffer;
+      if(p_render->is_row_odd && !p_render->do_deinterlace_bitmap)row+=p_render->stride;
+      nula_capture_palette_barrier(p_render,p_render->row_window_pos,row,words);
+    }
+  }
+#endif
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE)
+  if(p_render->palette[index]!=rgba)p_render->nula_palette_version++;
+#endif
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+  /* Bitmap tables carry indices, so RGB-only changes do not invalidate them.
+   * First programming / clearing an upper slot changes flash resolution. */
+  uint32_t previous = p_render->palette[index];
+  p_render->palette[index] = rgba;
+  if (!p_render->nula_output_active ||
+      ((index & 8) && ((previous == 0) != (rgba == 0)))) {
+    p_render->render_tables_built = 0;
+  }
+#else
   p_render->palette[index] = rgba;
   p_render->render_tables_built = 0;
+#endif
 }
 
 void
@@ -1485,6 +1565,16 @@ render_render(struct render_struct* p_render, uint8_t data, int is_odd_tick) {
 
   if (p_render->p_render_pos <= p_render->p_render_pos_row_max) {
 
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+    if(p_render->nula_output_active && p_render->is_row_mode){
+      unsigned x=(unsigned)(p_render->p_render_pos-p_render->p_render_pos_row);
+      assert(x<80);
+      unsigned tag=p_render->is_teletext?4:(p_render->p_selected_render_func==p_render->p_render_blank_func?0:1);
+      if(!p_render->is_teletext && p_render->cursor_segment_index>=0 &&
+         p_render->cursor_segments[p_render->cursor_segment_index])tag|=2;
+      p_render->nula_row_tags[x]=tag;
+    }
+#endif
     p_render->p_selected_render_func(p_render, data, is_odd_tick);
 
     p_render->p_render_pos += k_render_words_per_8_pixels;
@@ -1610,6 +1700,9 @@ render_teletext_run_to_window(struct render_struct* p_render, uint32_t calls) {
 void
 render_teletext_run_end(struct render_struct* p_render, uint32_t calls) {
   uint32_t* p_start = p_render->p_render_pos;
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+  if(p_render->nula_output_active && p_render->is_row_mode){unsigned x=(unsigned)(p_start-p_render->p_render_pos_row);assert(x+calls<=80);memset(p_render->nula_row_tags+x,4,calls);}
+#endif
   p_render->p_render_pos += (calls * k_render_words_per_8_pixels);
   p_render->horiz_beam_pos += (calls * 8);
   render_mark_dirty(p_render, p_start, p_render->p_render_pos);
@@ -1648,6 +1741,13 @@ render_render_bitmap_run(struct render_struct* p_render,
     do_row1 = 1;
   }
 
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+  if(p_render->nula_output_active && p_render->is_row_mode){
+    unsigned x=(unsigned)(p_pos-p_render->p_render_pos_row);
+    unsigned n=count*(p_render->is_clock_2MHz?1:2);assert(x+n<=80);
+    memset(p_render->nula_row_tags+x,1,n);
+  }
+#endif
   render_check_table_built(p_render);
 #if BEEBJIT_RENDER_PACKED4
   if (do_row0 != do_row1) {
@@ -1756,6 +1856,9 @@ render_render_blank_run(struct render_struct* p_render, uint32_t count) {
       if (n > count) {
         n = count;
       }
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE) && BEEBJIT_NULA_INDEXED_EXPERIMENT
+      if(p_render->nula_output_active && p_render->is_row_mode){unsigned x=(unsigned)(p_pos-p_render->p_render_pos_row);assert(x+n<=80);memset(p_render->nula_row_tags+x,0,n);}
+#endif
       i = 0;
       if (p_render->is_row_mode &&
           BEEBJIT_RENDER_PACKED4 &&
@@ -2056,3 +2159,18 @@ render_set_beam_pos(struct render_struct* p_render,
   render_reset_render_pos(p_render);
 }
 
+
+#if (BEEBJIT_NULA_HOST_TEST || BEEBJIT_NULA_RENDER_BRIDGE)
+/* Host harness inspection only; excluded from firmware. */
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+const uint8_t* render_nula_test_tags(struct render_struct* p){return p->nula_row_tags;}
+#endif
+int render_nula_test_teletext(struct render_struct* p){return p->is_teletext;}
+uint32_t render_nula_test_version(struct render_struct* p) {return p->nula_palette_version;}
+uint32_t render_nula_test_palette(struct render_struct* p, unsigned i) {
+  return p->palette[i];
+}
+uint8_t render_nula_test_mapping(struct render_struct* p, unsigned i) {
+  return p->logical_to_physical_color[i];
+}
+#endif

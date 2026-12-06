@@ -52,6 +52,8 @@ enum {
 };
 
 static uint32_t s_fb[k_rows][k_row_words];
+uint32_t *panel_status_buffer(void) { return &s_fb[0][0]; }
+_Static_assert(k_rows >= 240, "status backup must fit framebuffer");
 static const uint16_t *s_row_table[BOARD_DISPLAY_HEIGHT + 1];
 static struct render s_render;
 // A colour code (pixel.h) to the panel's 4-bit code.
@@ -123,6 +125,7 @@ void machine_view_map(int display_row, int row)
     s_view_map[display_row] = (const uint16_t *)(s_view_fb + row * k_row_words);
     s_row_table[display_row] = s_view_map[display_row];
 }
+bool machine_view_owns_touch(void) { return s_view_rows > 0; }
 bool machine_view_shown(void) { return s_view_shown; }
 static void view_free(void)
 {

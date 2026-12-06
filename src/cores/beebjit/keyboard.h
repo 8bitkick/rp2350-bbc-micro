@@ -72,6 +72,9 @@ void keyboard_rewind(struct keyboard_struct* p_keyboard, uint64_t stop_cycles);
 
 void keyboard_read_queue(struct keyboard_struct* p_keyboard);
 
+void keyboard_touch_scan_begin(struct keyboard_struct*, int code);
+int keyboard_touch_scan_seen(struct keyboard_struct*);
+
 int keyboard_bbc_is_key_pressed(struct keyboard_struct* p_keyboard,
                                 uint8_t row,
                                 uint8_t col);

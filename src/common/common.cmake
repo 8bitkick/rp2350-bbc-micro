@@ -3,7 +3,10 @@
 # front end (frontend.c), drive 0 and the save disc (drive.c), the flash (mem.c), the boot
 # guard, the sound. A machine calls common_setup(<target>).
 
+option(BOOT_FILE_SELECTOR "BOOT and touchscreen keyboard, settings and SD title chooser" ON)
+
 function(common_setup TARGET)
+    target_compile_definitions(${TARGET} PRIVATE WITH_BOOT_FILE_SELECTOR=$<BOOL:${BOOT_FILE_SELECTOR}>)
     execute_process(COMMAND git rev-parse --short=12 HEAD
         WORKING_DIRECTORY ${TOP_DIR} OUTPUT_VARIABLE BOOT_BUILD_ID
         OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
@@ -15,6 +18,7 @@ function(common_setup TARGET)
             ${COMMON_DIR}/boot_banner.c
             ${COMMON_DIR}/api/api.c
             ${COMMON_DIR}/frontend.c
+            ${COMMON_DIR}/sd_persist.c
             ${COMMON_DIR}/drive.c           # the disc in drive 0, the save disc
             ${COMMON_DIR}/mem.c             # the flash, by the board's layout
             ${COMMON_DIR}/system.c          # both machines in one flash: which boots (docs/dual-boot.md)

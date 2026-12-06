@@ -205,7 +205,7 @@ Model B's three):
 |---|---|
 | `roms/os/os12.rom` | MOS 1.20 (Model B) |
 | `roms/general/basic2.rom` | BBC BASIC II (Model B) |
-| `roms/general/dfs09.rom` | DFS 0.90 (Model B) |
+| `roms/general/dfs12.rom` | DFS 1.20 (Model B) |
 | `roms/mos3.20/` `mos.rom`, `dfs.rom`, `viewsht.rom`, `edit.rom`, `basic4.rom`, `adfs.rom`, `view.rom`, `terminal.rom` | MOS 3.20 (Master 128) |
 | `roms/general/gxr.rom` | Graphics Extension ROM (optional, built in when present) |
 
@@ -302,5 +302,26 @@ Presto builds can enable an original SteelSeries Nimbus and a Classic Bluetooth 
 keyboard with `-DBLUETOOTH=ON`. The web interface then provides discovery,
 connection/reconnection and separately saved per-machine controls and keyboard
 mappings for both BBC Model B and Master. BLE-only keyboards and Nimbus+ are not
-supported. Bluetooth is off by default; this upstream port needs hardware testing.
+supported. Bluetooth is off by default.
 See [Bluetooth setup, build and validation](docs/bluetooth.md).
+
+### Touchscreen controls
+
+Touch the running emulator to open its keyboard. Tap a key to press it and resume,
+or choose **SETTINGS** for the SD file chooser, machine/sound/LED configuration,
+and system status. BOOT opens the file chooser directly. Tap a filename to load
+it; **PG-UP / PG-DOWN** page through longer lists. Bluetooth pairing and key/button
+mapping can also be managed on the touchscreen, without a browser.
+
+Keyboard and Nimbus navigation remain available. Emulation pauses and sound mutes
+while a menu is open; web and Bluetooth stay responsive. See the [screen previews,
+controls and build options](docs/startup-screen.md#touchscreen-and-boot-menus).
+
+
+### BBC enhancements in the dual-boot build
+
+The Model B uses adaptive sideways-bank dispatch and the VideoNuLA palette path in the dual-boot build. Classic BBC video continues to use the packed display path. For a standalone Model B build, enable these features with `-DBEEBJIT_ADAPTIVE_BANKS=ON -DPRESTO_NULA_DISPLAY_EXPERIMENT=ON`. DFS 1.20 is used with 64 KB of sideways RAM in banks 4–7.
+
+Both machines write changes to eligible 40- and 80-track DFS SSD images loaded from the SD card. Allow the write to finish before powering off. The status API reports pending writes, errors and completed saves in `sd_save`. The writer verifies the original, writes and checks a temporary image, and keeps the previous version as a backup. Images uploaded over the web stay session-only.
+
+The owl startup screen and touchscreen BOOT controls are inherited from PR #13. The Master borrows its renderer framebuffer for the menu so a resident plugin and the menu can share limited SRAM. Model B touchscreen keys wait for the emulated keyboard scan, up to ten frames. The Master holds a touchscreen key for five frames. Ordinary web key presses retain their three-frame timing.

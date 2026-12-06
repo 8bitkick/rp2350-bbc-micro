@@ -15,6 +15,9 @@
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
+#if BEEBJIT_VIDEO_SWITCH_TRACE
+#include <stdio.h>
+#endif
 
 #if BEEBJIT_RENDER_WIRE
 /* Render calls go to the renderer through a ring (port specific). */
@@ -3393,6 +3396,17 @@ video_ula_write_ctrl(struct video_struct* p_video, uint8_t val) {
   old_is_teletext = !!(p_video->video_ula_control & k_ula_teletext);
   new_is_teletext = !!(val & k_ula_teletext);
 
+#if BEEBJIT_VIDEO_SWITCH_TRACE
+  if (new_clock_speed != old_clock_speed) {
+    video_advance_crtc_timing(p_video);
+    printf("clock-switch ticks=%"PRIu64" val=%02x h=%u row=%u ra=%u r0=%u r4=%u r7=%u vsync=%"PRId64"\n",
+           timing_get_scaled_total_timer_ticks(p_video->p_timing), val,
+           p_video->horiz_counter, p_video->vert_counter, p_video->scanline_counter,
+           p_video->crtc_registers[0], p_video->crtc_registers[4], p_video->crtc_registers[7],
+           p_video->last_vsync_lower_ticks);
+  }
+#endif
+
   if (new_clock_speed != old_clock_speed) {
     if (!p_video->is_rendering_active) {
       /* Must be called before updating p_video->video_ula_control. */
@@ -3462,7 +3476,24 @@ video_ula_write(struct video_struct* p_video, uint8_t addr, uint8_t val) {
     video_ula_write_palette(p_video, val);
     break;
   case 2:
+#if BEEBJIT_NULA_PALETTE_EXPERIMENT
+    /* Palette-only experiment: NuLA reset leaves the ordinary ULA mapping
+     * and control register intact. Discard a partially written RGB pair. */
+    if ((val >> 4) == 4) {
+      if (p_video->is_rendering_active) video_advance_crtc_timing(p_video);
+      p_video->nula_pending_palette = -1;
+      for (index = 0; index < 16; ++index) {
+        pixel = 0;
+        if (index < 8) {
+          pixel = 0xff000000u | ((index & 1) ? 0xff0000u : 0) |
+                  ((index & 2) ? 0xff00u : 0) | ((index & 4) ? 0xffu : 0);
+        }
+        render_set_palette(p_video->p_render, index, pixel);
+      }
+    }
+#else
     /* NuLA control register. Not yet implemented. */
+#endif
     break;
   case 3:
     /* NuLA palette register. */
@@ -3475,6 +3506,14 @@ video_ula_write(struct video_struct* p_video, uint8_t addr, uint8_t val) {
       video_advance_crtc_timing(p_video);
     }
 
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    /* Called on the producer core after bringing video up to this write. */
+    extern int beeb_nula_request_output(struct render_struct*);
+    if (!beeb_nula_request_output(p_video->p_render)) {
+      p_video->nula_pending_palette = -1;
+      break;
+    }
+#endif
     index = (p_video->nula_pending_palette >> 4);
     pixel = 0xff000000;
     tmp = ((p_video->nula_pending_palette & 0xf) * 0x11);

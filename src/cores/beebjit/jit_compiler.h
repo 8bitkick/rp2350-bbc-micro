@@ -76,4 +76,16 @@ int32_t jit_compiler_testing_get_x_fixup(struct jit_compiler* p_compiler,
 int32_t jit_compiler_testing_has_fixups(struct jit_compiler* p_compiler,
                                         uint16_t addr);
 
+#if BEEBJIT_BANK_CACHE
+struct jit_bank_fixup {
+  int32_t nz;
+  int16_t cycles, countdown_adjustment, a, x, y;
+  uint16_t c, v;
+  uint8_t flags;
+};
+const uint8_t* jit_compiler_bank_flags(struct jit_compiler*);
+int jit_compiler_bank_export(struct jit_compiler*, uint16_t, struct jit_bank_fixup*);
+void jit_compiler_bank_import(struct jit_compiler*, uint16_t, const struct jit_bank_fixup*);
+#endif
+
 #endif /* BEEJIT_JIT_COMPILER_H */

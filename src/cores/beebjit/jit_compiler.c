@@ -1,4 +1,7 @@
 #include "jit_compiler.h"
+#if BEEBJIT_RECLAIM_DISC_CACHE
+#include "disc.h"
+#endif
 
 #include "bbc_options.h"
 #include "defs_6502.h"
@@ -784,6 +787,21 @@ jit_compiler_get_opcode_details(struct jit_compiler* p_compiler,
     }
   }
 
+#if BEEBJIT_BANK_INTERPRET
+  /* Experimental hybrid: avoid compiling frequently paged sideways code. */
+  if (addr_6502 >= 0x8000 && addr_6502 < 0xc000 && p_memory_access->bank_hot) {
+#if BEEBJIT_BANK_INTURBO
+    use_interp = 0;
+    use_inturbo = 1;
+#else
+    use_interp = 1;
+#endif
+    /* The handoff exits unconditionally; the live-opcode engine executes
+     * the original conditional branch, including its flags and timings. */
+    p_details->opbranch_6502 = k_bra_n;
+    p_details->branch_addr_6502 = -1;
+  }
+#endif
   if (use_interp) {
     p_uop = p_first_post_debug_uop;
 
@@ -924,7 +942,19 @@ void* BEEBJIT_MALLOC_BIG(size_t size);
 static void*
 jit_compiler_alloc_page(size_t size) {
 #ifdef BEEBJIT_MALLOC_BIG
-  void* p = BEEBJIT_MALLOC_BIG(size);
+  void* p;
+#if BEEBJIT_RECLAIM_DISC_CACHE && defined(BEEBJIT_TRY_MALLOC_BIG)
+  extern void* BEEBJIT_TRY_MALLOC_BIG(size_t);
+  p = BEEBJIT_TRY_MALLOC_BIG(size);
+  while ((p == NULL) && disc_reclaim_clean_cache()) {
+    p = BEEBJIT_TRY_MALLOC_BIG(size);
+  }
+  if (p == NULL) {
+    p = BEEBJIT_MALLOC_BIG(size);
+  }
+#else
+  p = BEEBJIT_MALLOC_BIG(size);
+#endif
   if (p == NULL) {
     util_bail("jit_compiler_alloc_page failed");
   }
@@ -1164,7 +1194,10 @@ jit_compiler_try_make_dynamic_opcode(struct jit_compiler* p_compiler,
   uint16_t addr = p_opcode->addr_6502;
   uint16_t next_addr = (uint16_t) (addr + 1);
 
-  if (jit_opcode_find_uop(p_opcode, &index, k_opcode_interp) != NULL) {
+  if (jit_opcode_find_uop(p_opcode, &index, k_opcode_interp) != NULL ||
+      jit_opcode_find_uop(p_opcode, &index, k_opcode_inturbo) != NULL) {
+    /* These handlers already fetch live operands; there is no compiled
+     * operand-address uop to rewrite into a dynamic load. */
     return;
   }
 
@@ -2226,3 +2259,32 @@ jit_compiler_testing_has_fixups(struct jit_compiler* p_compiler,
                                 uint16_t addr) {
   return !!(p_compiler->addr_flags[addr] & k_addr_flag_has_fixups);
 }
+
+#if BEEBJIT_BANK_CACHE
+#if !BEEBJIT_JIT_COMPACT
+#error Bank cache requires compact fixup metadata
+#endif
+const uint8_t* jit_compiler_bank_flags(struct jit_compiler* c) { return c->addr_flags; }
+int jit_compiler_bank_export(struct jit_compiler* c, uint16_t addr, struct jit_bank_fixup* out) {
+  memset(out, 0, sizeof(*out));
+  /* History is a global address-keyed heuristic, not saved across banks. */
+  out->flags = c->addr_flags[addr] & ~k_addr_flag_has_history;
+  if (out->flags & k_addr_flag_has_fixups) {
+    struct jit_compile_fixups* f=jit_compiler_get_fixups(c,addr,0);
+    assert(f != NULL);
+    out->nz=f->nz; out->cycles=f->cycles; out->countdown_adjustment=f->countdown_adjustment;
+    out->a=f->a; out->x=f->x; out->y=f->y; out->c=f->c; out->v=f->v;
+  }
+  return out->flags != 0;
+}
+void jit_compiler_bank_import(struct jit_compiler* c, uint16_t addr, const struct jit_bank_fixup* in) {
+  if(in->flags & k_addr_flag_has_fixups) {
+    /* Exported pages stay allocated for the lifetime of this JIT instance. */
+    struct jit_compile_fixups* f=jit_compiler_get_fixups(c,addr,0);
+    assert(f != NULL);
+    f->nz=in->nz; f->cycles=in->cycles; f->countdown_adjustment=in->countdown_adjustment;
+    f->a=in->a; f->x=in->x; f->y=in->y; f->c=in->c; f->v=in->v;
+  }
+  c->addr_flags[addr]=in->flags;
+}
+#endif

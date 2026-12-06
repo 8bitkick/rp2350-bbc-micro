@@ -35,7 +35,9 @@
 #include "../../common/boot_guard.h"
 
 #include <assert.h>
+#if !defined(__APPLE__)
 #include <malloc.h>
+#endif
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -166,6 +168,17 @@ beebjit_embedded_malloc(size_t size) {
   }
   if (p_ret == NULL) {
     /* (an out-of-memory panic then reports this size and the SRAM total) */
+#ifdef BEEBJIT_TEST_ALLOC_LIMIT
+    extern size_t beebjit_test_small_limit;
+    if (beebjit_test_small_limit &&
+        ((s_small_live >= beebjit_test_small_limit) ||
+         (size > beebjit_test_small_limit - s_small_live))) {
+      printf("host SRAM limit: request %u, live %u, limit %u\n",
+             (unsigned) size, (unsigned) s_small_live,
+             (unsigned) beebjit_test_small_limit);
+      return NULL;
+    }
+#endif
     boot_guard_note(size, s_small_live);
     p_ret = malloc(size);
     if (p_ret != NULL) {
@@ -173,17 +186,28 @@ beebjit_embedded_malloc(size_t size) {
     }
   }
   if (beebjit_embedded_log_allocs) {
+    unsigned heap_free = 0;
+#if !defined(__APPLE__)
     struct mallinfo m = mallinfo();
+    heap_free = (unsigned) m.fordblks;
+#endif
     (void) printf("alloc %u -> %s %p (heap end %p, %u free in heap) from %p\n",
                   (unsigned) size,
                   big_owns(p_ret) ? "big" : "ram",
                   p_ret,
                   sbrk(0),
-                  (unsigned) m.fordblks,
+                  heap_free,
                   s_alloc_caller);
     s_alloc_caller = NULL;
   }
   return p_ret;
+}
+
+/* Optional acceleration storage must never consume scarce SRAM on failure. */
+void*
+beebjit_embedded_try_malloc_big(size_t size) {
+  big_init();
+  return s_big_base ? big_alloc(size) : NULL;
 }
 
 void*

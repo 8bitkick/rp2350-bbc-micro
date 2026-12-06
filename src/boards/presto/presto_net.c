@@ -46,6 +46,7 @@
 #include "api.h"
 #include "board.h"
 #include "drive.h"
+#include "sd_persist.h"
 #include "boot_guard.h"
 
 #define HOSTNAME "beeb"
@@ -115,6 +116,7 @@ void net_restart(bool after_reply) {
 // ---------------------------------------------------------------------------------------
 // The link
 
+static bool radio_on;           // also polled for Bluetooth without Wi-Fi credentials
 static bool wifi_on;            // the chip is up and there's a network to join
 static int link_status;
 static bool announced;
@@ -137,17 +139,22 @@ void net_init(void) {
 
 static void net_start(void) {
     const cred_t *c = saved_cred();
-    if (!c) {
+    if (c) {
+        snprintf(ssid_ram, sizeof(ssid_ram), "%s", c->ssid);
+        snprintf(pass_ram, sizeof(pass_ram), "%s", c->pass);
+    } else {
         printf("NET no WiFi network saved (!wifi <ssid> <password>)\n");
+#if !NIMBUS_TEST
         return;
+#endif
     }
-    snprintf(ssid_ram, sizeof(ssid_ram), "%s", c->ssid);
-    snprintf(pass_ram, sizeof(pass_ram), "%s", c->pass);
     boot_guard_step(40);
     if (cyw43_arch_init_with_country(CYW43_COUNTRY_UK)) {
         printf("NET WiFi chip didn't start\n");
         return;
     }
+    radio_on = true;
+    if (!c) return; // net_poll starts Bluetooth immediately in offline mode.
     boot_guard_step(41);
     cyw43_arch_enable_sta_mode();
     boot_guard_step(42);
@@ -159,9 +166,6 @@ static void net_start(void) {
     join();
     boot_guard_step(45);
     wifi_on = true;
-#if NIMBUS_TEST
-    presto_bluetooth_start();
-#endif
 }
 
 static void check_link(void) {
@@ -191,15 +195,23 @@ static void check_link(void) {
 }
 
 void net_poll(void) {
-    if (!wifi_on) return;
+    if (!radio_on) return;
     uint32_t now = time_us_32();
     if (now - last_poll_us < 500) return;
     last_poll_us = now;
     cyw43_arch_poll();
-    if (now - last_link_check_us > 200000) {
+    if (wifi_on && now - last_link_check_us > 200000) {
         last_link_check_us = now;
         check_link();
     }
+#if NIMBUS_TEST
+    // Do not power up Bluetooth (including incoming/page scans) during DHCP.
+    static bool bluetooth_started;
+    if (!bluetooth_started && net_bluetooth_ready()) {
+        bluetooth_started = true;
+        presto_bluetooth_start();
+    }
+#endif
 }
 
 static const char *link_name(void) {
@@ -223,6 +235,21 @@ bool net_boot_configured(void) { return saved_cred() != NULL; }
 bool net_boot_address_ready(void) {
     return wifi_on && cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) == CYW43_LINK_UP &&
         !ip4_addr_isany_val(*netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]));
+}
+bool net_bluetooth_ready(void) {
+    static bool waiting, offline_allowed;
+    static uint32_t wait_started;
+    if (net_boot_has_address() || !net_boot_configured()) {
+        waiting = offline_allowed = false;
+        return true;
+    }
+    uint32_t now = time_us_32();
+    if (!waiting) { waiting = true; wait_started = now; }
+    // Keep offline access through automatic Wi-Fi retries. A restored address
+    // resets the grace period for a subsequent outage.
+    if ((uint32_t)(now - wait_started) >= 30000000u)
+        offline_allowed = true;
+    return offline_allowed;
 }
 void net_boot_status(char *out, size_t size) {
     snprintf(out, size, "%s", net_boot_address_ready() ?
@@ -753,6 +780,7 @@ static void act(conn_t *c) {
                 respond_error(c, 400, why);
                 break;
             }
+            if(!sd_persist_sync()){respond_error(c,500,"Plugin installed, but SD save failed; restart cancelled");break;}
             int n = snprintf(j, sizeof j, "{\"installed\":true,\"restart\":true,\"app\":");
             app_json(j + n, sizeof j - (uint32_t) n - 1, false);
             strcat(j, "}");
@@ -993,7 +1021,7 @@ void net_frame(void) {
         net_started = true;
         net_start();
     }
-    if (!wifi_on) return;
+    if (!wifi_on) { net_poll(); return; }
     if (!server_started) { start_server(); server_started = true; }
     last_poll_us -= 1000;   // (always poll here: in turbo core 0 seldom waits for core 1)
     net_poll();

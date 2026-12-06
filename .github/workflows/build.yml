@@ -10,6 +10,22 @@ on:
   workflow_dispatch:
 
 jobs:
+  bbc-regressions:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: BBC input, SD saves, bank invalidation and display
+        run: |
+          sh tests/beeb_bank_switch/run.sh
+          sh tests/sd_persist/run.sh
+          python3 tests/sd_persist/beeb_test.py
+          python3 tests/touch_keys/queue_test.py
+          python3 tests/boot_status/test.py
+          python3 tests/boot_status/master_borrow_test.py
+          python3 tests/startup/display_dma_restart_test.py
+          python3 tests/nula/test_scanout_buffer.py
+          python3 tests/nula/test_packed_scanout.py
+
   firmware:
     name: ${{ matrix.machine }} / ${{ matrix.board }} / ${{ matrix.features }}
     runs-on: ubuntu-24.04
@@ -29,7 +45,7 @@ jobs:
           path: deps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
       - name: Fetch the toolchain, the SDK and Elite
-        run: scripts/setup.sh --no-build
+        run: scripts/setup.sh --no-build --beeb
       - name: Blank system files and the Master's disc
         run: |
           scripts/blank-system-files.sh
@@ -44,9 +60,18 @@ jobs:
           . deps/env.sh
           F=""
           [ "${{ matrix.features }}" = "sound+ambient" ] && F="-DSOUND=ON -DAMBIENT=ON"
+          if [ "${{ matrix.machine }}/${{ matrix.features }}" = "beeb/sound+ambient" ]; then
+            F="$F -DBEEBJIT_ADAPTIVE_BANKS=ON -DPRESTO_NULA_DISPLAY_EXPERIMENT=ON"
+          fi
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMACHINE=${{ matrix.machine }} -DBOARD=${{ matrix.board }} $F
           ninja -C build
           ls -la build/*.uf2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.machine }}-${{ matrix.features }}-symbols
+          path: |
+            build/*.elf
+            build/*.elf.map
 
   # The program hook, built with a small test program on each machine.
   app:
@@ -63,7 +88,7 @@ jobs:
         with:
           path: deps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
-      - run: scripts/setup.sh --no-build
+      - run: scripts/setup.sh --no-build --beeb
       - name: Blank system files and the Master's disc
         run: |
           scripts/blank-system-files.sh
@@ -116,12 +141,15 @@ jobs:
         if: steps.sys.outputs.ok == '1' && matrix.target == 'qemu'
         run: |
           sudo apt-get update && sudo apt-get install -y qemu-system-arm ninja-build
-          scripts/setup.sh --no-build
+          scripts/setup.sh --no-build --beeb
       - name: Build and test (interpreter, then the JIT)
         if: steps.sys.outputs.ok == '1'
         timeout-minutes: 60
         run: |
           [ -f deps/env.sh ] && . deps/env.sh
           src/machines/beeb/harness/build.sh ${{ matrix.target }}
-          src/machines/beeb/harness/tests.sh ${{ matrix.target }}
-          JIT=1 src/machines/beeb/harness/tests.sh ${{ matrix.target }}
+          for fixture in release legacy; do
+            export BBC_TEST_FIXTURE="$fixture"
+            src/machines/beeb/harness/tests.sh ${{ matrix.target }}
+            if [ "${{ matrix.target }}" = qemu ]; then JIT=1 src/machines/beeb/harness/tests.sh qemu; fi
+          done

@@ -168,4 +168,10 @@ void render_set_beam_pos(struct render_struct* p_render,
 struct teletext_struct* render_get_teletext(struct render_struct* p_render);
 #endif
 
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+/* Call only with rendering stopped and the wire drained. */
+void render_nula_enable_indexed(struct render_struct* p_render);
+int render_nula_indexed_active(struct render_struct* p_render);
+#endif
+
 #endif /* BEEBJIT_RENDER_H */

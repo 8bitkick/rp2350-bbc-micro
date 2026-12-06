@@ -1469,6 +1469,15 @@ t2_emit_pull16_body(struct util_buffer* p_buf) {
 
 static void
 t2_emit_jump_to_state_pc(struct util_buffer* p_buf) {
+#if BEEBJIT_BANK_INTURBO
+  /* The shared exit dispatcher selects live bank handlers or normal JIT
+   * code. This also avoids compiling a throwaway entry after every I/O or
+   * timer fallback from a hot bank. */
+  t2_mov32(p_buf, REG_ADDR, (uint32_t) (uintptr_t) g_t2.p_state_6502);
+  t2_ldr(p_buf, REG_INTURBO_PC, REG_ADDR,
+         offsetof(struct state_6502, abi_state.reg_pc));
+  t2_b(p_buf, g_t2.p_stub_inturbo_exit);
+#else
   t2_mov32(p_buf, k_t2_lr, ((uint32_t) (uintptr_t) g_t2.p_stub_compile | 1));
   t2_mov32(p_buf, REG_ADDR, (uint32_t) (uintptr_t) g_t2.p_state_6502);
   t2_ldr(p_buf, REG_JIT_SCRATCH, REG_ADDR,
@@ -1479,6 +1488,7 @@ t2_emit_jump_to_state_pc(struct util_buffer* p_buf) {
   t2_dp_imm(p_buf, k_t2_op_add, 0, REG_JIT_SCRATCH, REG_JIT_SCRATCH,
             K_JIT_ADDR);
   t2_bx(p_buf, REG_JIT_SCRATCH);
+#endif
 }
 
 /* r0 = *p_ptr_to_ptr, as a constant load then a load. */
@@ -1671,9 +1681,17 @@ t2_generate_stubs(void) {
   /* Into inturbo: the handler for the opcode at REG_INTURBO_PC. */
   t2_stub_at(p_buf, K_T2_STUB_INTURBO, g_t2.p_stub_inturbo);
   t2_ldrb_reg(p_buf, REG_JIT_SCRATCH, REG_MEM, REG_INTURBO_PC);
+#if BEEBJIT_INTURBO_SRAM
+  extern uintptr_t beebjit_inturbo_targets[256];
+  t2_mov32(p_buf, REG_SCRATCH1, (uintptr_t) beebjit_inturbo_targets);
+  t2_dp_reg(p_buf, k_t2_op_add, 0, REG_JIT_SCRATCH, REG_SCRATCH1,
+            REG_JIT_SCRATCH, k_t2_lsl, 2);
+  t2_ldr(p_buf, REG_JIT_SCRATCH, REG_JIT_SCRATCH, 0);
+#else
   t2_mov32(p_buf, REG_SCRATCH1, ((uint32_t) K_INTURBO_ADDR | 1));
   t2_dp_reg(p_buf, k_t2_op_add, 0, REG_JIT_SCRATCH, REG_SCRATCH1,
             REG_JIT_SCRATCH, k_t2_lsl, K_INTURBO_OPCODE_SHIFT);
+#endif
   t2_bx(p_buf, REG_JIT_SCRATCH);
 
   /* Out of inturbo: to the JIT code for REG_INTURBO_PC, with lr = the compile
@@ -1681,6 +1699,26 @@ t2_generate_stubs(void) {
    */
   t2_stub_at(p_buf, K_T2_STUB_INTURBO_EXIT, g_t2.p_stub_inturbo_exit);
   t2_ubfx(p_buf, REG_INTURBO_PC, REG_INTURBO_PC, 0, 16);
+#if BEEBJIT_BANK_INTURBO
+  /* Hot sideways code uses the existing live-opcode handlers directly.
+   * No per-address translation is needed between instructions. All tests
+   * below preserve the emulated flags; handlers retain their existing
+   * countdown, hardware-access and interrupt fallbacks. */
+  t2_ubfx(p_buf, REG_JIT_SCRATCH, REG_INTURBO_PC, 14, 2);
+  t2_dp_imm(p_buf, k_t2_op_eor, 0, REG_JIT_SCRATCH, REG_JIT_SCRATCH, 2);
+  uint32_t bank_skip = util_buffer_get_pos(p_buf);
+  t2_cbz_skip(p_buf, 1, REG_JIT_SCRATCH, 2); /* Patched below. */
+  struct cpu_driver* bank_driver = (struct cpu_driver*) g_t2.p_context;
+  t2_mov32(p_buf, REG_JIT_SCRATCH, (uint32_t) (uintptr_t)
+      &bank_driver->p_extra->p_memory_access->bank_hot);
+  t2_ldrb(p_buf, REG_JIT_SCRATCH, REG_JIT_SCRATCH, 0);
+  t2_cbz_skip(p_buf, 0, REG_JIT_SCRATCH, 4);
+  t2_b(p_buf, g_t2.p_stub_inturbo);
+  uint32_t bank_end = util_buffer_get_pos(p_buf);
+  util_buffer_set_pos(p_buf, bank_skip);
+  t2_cbz_skip(p_buf, 1, REG_JIT_SCRATCH, bank_end - bank_skip - 2);
+  util_buffer_set_pos(p_buf, bank_end);
+#endif
   t2_shift(p_buf, k_t2_lsl, 0, REG_JIT_SCRATCH, REG_INTURBO_PC,
            K_JIT_BYTES_SHIFT);
   t2_dp_imm(p_buf, k_t2_op_orr, 0, REG_JIT_SCRATCH, REG_JIT_SCRATCH, 1);
@@ -1731,6 +1769,7 @@ t2_generate_stubs(void) {
   t2_addw(p_buf, REG_ADDR, REG_ADDR, 1);
   t2_emit_jump_scratch(p_buf);
 
+
   t2_stub_at(p_buf, K_T2_STUB_END, ((uint8_t*) K_T2_STUB_ADDR + K_T2_STUB_END));
   assert(util_buffer_get_pos(p_buf) <= K_T2_STUB_SIZE);
   t2_flush(p_stubs, K_T2_STUB_SIZE);
@@ -1759,6 +1798,14 @@ t2_setup(void* p_context) {
   t2_generate_stubs();
   /* Inturbo's handlers were written at JIT creation. */
   t2_flush((void*) K_INTURBO_ADDR, K_INTURBO_SIZE);
+#if BEEBJIT_INTURBO_SRAM
+  extern uint8_t beebjit_inturbo_sram[64][K_INTURBO_OPCODE_SIZE];
+  t2_flush(beebjit_inturbo_sram, sizeof(beebjit_inturbo_sram));
+#if BEEBJIT_INTURBO_SRAM_DISPATCH
+  extern uint8_t beebjit_inturbo_dispatch[128];
+  t2_flush(beebjit_inturbo_dispatch, sizeof(beebjit_inturbo_dispatch));
+#endif
+#endif
 }
 
 uint32_t

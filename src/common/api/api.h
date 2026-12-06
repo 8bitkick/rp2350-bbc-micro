@@ -56,6 +56,9 @@ char *api_buffer(size_t *size);
 // keys from the web page (and "!keys"), by matrix code, held a few frames each: let out between
 // frames (frontend_frame)
 void api_frame(void);
+// Queue a touchscreen tap after resuming with machine-specific hold timing.
+// Ordinary web/USB commands retain their existing timing.
+void api_touch_keys(const char *commands);
 
 #ifdef __cplusplus
 }

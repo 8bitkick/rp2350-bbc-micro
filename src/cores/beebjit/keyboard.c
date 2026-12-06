@@ -72,6 +72,9 @@ struct keyboard_struct {
   uint8_t keyboard_links;
   uint8_t remap[256];
 
+  /* Optional observation only: never alters the matrix or key owners. */
+  uint8_t touch_scan_code;
+  uint8_t touch_scan_seen;
   int log_replay;
 };
 
@@ -749,6 +752,8 @@ void
 keyboard_power_on_reset(struct keyboard_struct* p_keyboard) {
   uint32_t i;
   uint8_t keyboard_links = p_keyboard->keyboard_links;
+  p_keyboard->touch_scan_code=0;
+  p_keyboard->touch_scan_seen=0;
 
   (void) memset(p_keyboard->p_virtual_keyboard,
                 '\0',
@@ -950,11 +955,22 @@ keyboard_rewind(struct keyboard_struct* p_keyboard, uint64_t stop_cycles) {
   }
 }
 
+void
+keyboard_touch_scan_begin(struct keyboard_struct* p, int code) {
+  p->touch_scan_code=code+1;
+  p->touch_scan_seen=0;
+}
+int
+keyboard_touch_scan_seen(struct keyboard_struct* p) { return p->touch_scan_seen; }
+
 int
 keyboard_bbc_is_key_pressed(struct keyboard_struct* p_keyboard,
                             uint8_t row,
                             uint8_t col) {
-  return p_keyboard->p_active->bbc_keys[row][col];
+  int pressed=p_keyboard->p_active->bbc_keys[row][col];
+  if (pressed && p_keyboard->touch_scan_code==((row<<4)|col)+1)
+    p_keyboard->touch_scan_seen=1;
+  return pressed;
 }
 
 int

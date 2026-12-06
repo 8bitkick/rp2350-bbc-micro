@@ -20,6 +20,9 @@
 #include "hardware/structs/scb.h"
 #include "boot_guard.h"
 #include "system.h"
+#if PRESTO_NULA_RUNTIME_DIAG
+#include "../machines/beeb/nula/diagnostics.h"
+#endif
 
 #define BOOT_STARTING 0xb00757a7u
 #define BOOT_FAULTED  0xb007fa17u
@@ -105,6 +108,9 @@ void boot_guard_ok(void) {
 
 // the stacked registers of whatever faulted: r0-r3, r12, lr, pc, xpsr
 void __used boot_guard_fault(uint32_t *frame) {
+#if PRESTO_NULA_RUNTIME_DIAG
+    beeb_nula_diag_fault(frame[6],scb_hw->cfsr,scb_hw->bfar);
+#endif
     if (record.state == BOOT_STARTING) {
         record.pc = frame[6];
         record.lr = frame[5];
@@ -121,6 +127,9 @@ void __used boot_guard_fault(uint32_t *frame) {
 // an SDK panic (PICO_PANIC_FUNCTION): "panic" with pc = the message's address (a string in the
 // ELF: arm-none-eabi-objdump -s --start-address=<pc> ...) and lr = who panicked
 void __attribute__((noreturn)) boot_guard_panic(const char *fmt, ...) {
+#if PRESTO_NULA_RUNTIME_DIAG
+    beeb_nula_diag_panic((uint32_t)fmt,(uint32_t)__builtin_return_address(0));
+#endif
     if (record.state == BOOT_STARTING) {
         record.pc = (uint32_t) fmt;
         record.lr = (uint32_t) __builtin_return_address(0);

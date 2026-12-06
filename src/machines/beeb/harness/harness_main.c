@@ -30,6 +30,7 @@
 
 #include "../beebjit_embedded.h"
 #include "cpu_driver.h"
+#include "memory_access.h"
 #if BEEBJIT_ASM_THUMB2
 #include "asm/thumb2/thumb2_defs.h"
 #include "asm/asm_platform.h"
@@ -43,16 +44,29 @@
 #endif
 
 #include "bbc.h"
+#include "render.h"
+#include "jit.h"
 #include "keyboard.h"
 #include "timing.h"
 #include "video.h"
 #include "util.h"
 
 #include <stdio.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
 static struct bbc_struct* s_p_bbc;
+#ifdef BEEBJIT_TEST_ALLOC_LIMIT
+size_t beebjit_test_small_limit;
+#endif
+static uint32_t s_reset_timer;
+static int s_reset_hard;
+static void soft_reset_test(void* unused) {
+  (void)unused; timing_stop_timer(bbc_get_timing(s_p_bbc),s_reset_timer);
+  bbc_request_reset(s_p_bbc,s_reset_hard);
+}
+
 
 /* ---- beebjit_host.h ---- */
 
@@ -121,14 +135,107 @@ beebjit_host_fixed_region(void* p_addr, size_t size) {
   return harness_host_fixed_region(p_addr, size);
 }
 
+static size_t s_big_limit;
+
 size_t
 beebjit_host_big_region(uint8_t** p_base) {
-  return harness_host_big_region(p_base);
+  size_t size = harness_host_big_region(p_base);
+  return s_big_limit && s_big_limit < size ? s_big_limit : size;
 }
 
 /* ---- Frames ---- */
 
 static uint32_t s_fb[k_beebjit_panel_rows][k_beebjit_panel_row_words];
+#if BEEBJIT_NULA_PALETTE_EXPERIMENT
+/* Host RGB565 framebuffer; not allocated by firmware. */
+static uint16_t s_rgb[256][480];
+extern uint32_t render_nula_test_palette(struct render_struct*, unsigned);
+extern uint32_t render_nula_test_version(struct render_struct*);
+extern int render_nula_test_teletext(struct render_struct*);
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+#include "../../../../tests/nula/indexed_scanline.c"
+#if BEEBJIT_NULA_FIRMWARE_BRIDGE_TEST
+#include "../nula/triple.c"
+#include "../nula/framebuffer.c"
+#if BEEBJIT_NULA_PACKED_PROBE
+#include "../../../../tests/nula/packed_rows/probe.h"
+#endif
+#include "../nula/output.c"
+#if BEEBJIT_NULA_PACKED_PROBE
+#undef nula_palette_batch
+#undef nula_fb_write_row
+#endif
+static uint32_t host_packed_cache[256][61];
+static const uint16_t* host_packed_rows[481];
+static int host_cache_locked;
+uint32_t board_nula_cache_lock(void){assert(!host_cache_locked);host_cache_locked=1;return 0;}
+void board_nula_cache_unlock(uint32_t irq){assert(host_cache_locked && !irq);host_cache_locked=0;}
+void board_display_nula_reader(int (*reader)(unsigned,void*)){(void)reader;}
+bool board_display_switch_nula(bool rgb,const uint16_t*const* rows){
+ (void)rgb;(void)rows;return true; /* Host substitute for stopped LCD DMA. */
+}
+#else
+extern const uint8_t* render_nula_test_tags(struct render_struct*);
+static struct nula_scanline s_nula_line;
+static uint32_t s_palette_version=~0u;
+static int32_t s_pending_nula_row=-1;
+/* Bitmap spans are resolved before a palette update or at row completion. */
+static void nula_capture_span(struct render_struct* r,int32_t row,uint32_t* pixels,unsigned end){
+ assert(end<=80);
+ if(s_pending_nula_row<0){nula_begin_row(&s_nula_line);s_pending_nula_row=row;}
+ assert(s_pending_nula_row==row);
+ unsigned start=s_nula_line.words/3;
+ if(end<=start)return;
+ uint32_t version=render_nula_test_version(r);
+ if(version!=s_palette_version){
+  uint16_t colors[16];
+  for(unsigned i=0;i<16;i++){uint32_t v=render_nula_test_palette(r,i);colors[i]=((v>>12)&0xf00)|((v>>8)&0xf0)|((v>>4)&15);}
+  nula_palette_batch(&s_nula_line,colors);s_palette_version=version;
+ }
+ nula_draw_tagged(&s_nula_line,pixels+start,render_nula_test_tags(r)+start,end-start);
+}
+void nula_capture_palette_barrier(struct render_struct* r,int32_t row,uint32_t* pixels,unsigned end){
+ nula_capture_span(r,row,pixels,end);
+}
+#endif /* !firmware bridge test */
+#endif
+static void nula_capture_row(void* p, uint32_t row, uint32_t* pixels) {
+ if ((row >> 1) < 256) {
+#if BEEBJIT_NULA_INDEXED_EXPERIMENT
+#if BEEBJIT_NULA_FIRMWARE_BRIDGE_TEST
+#if BEEBJIT_NULA_PACKED_PROBE
+  packed_probe_input=pixels;
+#endif
+  if(beeb_nula_output_row(row,pixels)) {
+    uint32_t decoded[240];nula_fb_read_row(&fb,row>>1,decoded);
+    for(unsigned x=0;x<240;x++) {
+      uint32_t v=nula_fb_pin_order(decoded[x]);
+      assert(v==line.row[x]);
+      s_rgb[row>>1][x*2]=v;s_rgb[row>>1][x*2+1]=v>>16;
+    }
+  } else {
+    for(unsigned x=0,out=0;x<640;x++)if(x%4!=3){unsigned c=(pixels[x/8]>>(4*(x&7)))&7;s_rgb[row>>1][out++]=((c&4)?0xf800:0)|((c&2)?0x7e0:0)|((c&1)?31:0);}
+  }
+#else
+  struct render_struct* r=bbc_get_render(s_p_bbc);
+  if (render_nula_indexed_active(r)) {
+    nula_capture_span(r,row,pixels,80);
+    memcpy(s_rgb[row>>1],s_nula_line.row,sizeof s_rgb[0]);
+    s_pending_nula_row=-1;
+  } else {
+    for(unsigned x=0,out=0;x<640;x++)if(x%4!=3){unsigned c=(pixels[x/8]>>(4*(x&7)))&7;s_rgb[row>>1][out++]=((c&4)?0xf800:0)|((c&2)?0x7e0:0)|((c&1)?31:0);}
+  }
+#endif /* firmware bridge test */
+#elif BEEBJIT_RENDER_PACKED4
+  for(unsigned x=0,out=0;x<640;x++)if(x%4!=3){unsigned c=(pixels[x/8]>>(4*(x&7)))&7;s_rgb[row>>1][out++]=((c&4)?0xf800:0)|((c&2)?0x7e0:0)|((c&1)?31:0);}
+#else
+  for(unsigned x=0,out=0;x<640;x++)if(x%4!=3){uint32_t v=pixels[x];s_rgb[row>>1][out++]=((v>>8)&0xf800)|((v>>5)&0x7e0)|((v>>3)&31);}
+#endif
+ }
+ beebjit_panel_row(p,row,pixels);
+}
+#endif
+
 static struct beebjit_panel s_panel;
 static uint32_t s_frames;
 static uint32_t s_stats_from_frame;
@@ -187,7 +294,8 @@ static uint32_t s_frame_crc;
  * k_key_hold_frames. KEY is SPACE, RETURN, ESCAPE, F0..F9, UP, DOWN, LEFT,
  * RIGHT, SHIFT, CTRL, or one character (letters as capitals).
  */
-enum { k_max_key_events = 128, k_key_hold_frames = 5 };
+enum { k_max_key_events = 128 };
+static uint32_t s_key_hold_frames = 5;
 static uint32_t s_key_frames[k_max_key_events];
 static uint8_t s_key_done[k_max_key_events];
 static uint8_t s_key_codes[k_max_key_events];
@@ -248,6 +356,9 @@ parse_keys(const char* p_spec) {
 }
 
 static uint32_t s_key_timer_id;
+#ifdef BEEBJIT_TOUCH_KEYS_TEST
+#include "harness_keys.inc"
+#endif
 
 /* The key events, at their exact cycles: a timer, restarted for each. */
 static void
@@ -261,10 +372,13 @@ key_timer_fired(void* p) {
   (void) timing_stop_timer(p_timing, s_key_timer_id);
   for (i = 0; i < s_num_keys; ++i) {
     uint64_t t_down = ((uint64_t) s_key_frames[i] * 40000);
-    uint64_t t_up = (t_down + ((uint64_t) k_key_hold_frames * 40000));
+    uint64_t t_up = (t_down + ((uint64_t) s_key_hold_frames * 40000));
     if (!(s_key_done[i] & 1)) {
       if (t_down <= now) {
         s_key_done[i] |= 1;
+#ifdef BEEBJIT_TOUCH_KEYS_TEST
+        if(s_touch_keys || s_web_keys) touch_test_key(s_key_codes[i]); else
+#endif
         keyboard_system_key_pressed(p_keyboard, s_key_codes[i]);
       } else if ((next < 0) || ((int64_t) t_down < next)) {
         next = (int64_t) t_down;
@@ -273,6 +387,9 @@ key_timer_fired(void* p) {
     if ((s_key_done[i] & 1) && !(s_key_done[i] & 2)) {
       if (t_up <= now) {
         s_key_done[i] |= 2;
+#ifdef BEEBJIT_TOUCH_KEYS_TEST
+        if(!s_touch_keys && !s_web_keys)
+#endif
         keyboard_system_key_released(p_keyboard, s_key_codes[i]);
       } else if ((next < 0) || ((int64_t) t_up < next)) {
         next = (int64_t) t_up;
@@ -296,12 +413,43 @@ keys_start(void) {
   (void) timing_start_timer_with_value(p_timing, s_key_timer_id, 1);
 }
 
+static void save_ppm(const char* p_name);
 static void
 frame_callback(void* p, uint64_t cycles) {
+#ifdef BEEBJIT_TEST_TOP
+  if (s_frames >= 2000) {
+    unsigned lit = 0;
+    static unsigned captured;
+    for (unsigned y = 10; y < 15; ++y) {
+      for (unsigned x = 52; x < 425; ++x) {
+        lit += ((s_fb[y][x / 8] >> ((x % 8) * 4)) & 7) != 0;
+      }
+    }
+    if (lit) {
+      printf("top-band frame %u lit %u\n", s_frames, lit);
+      if (captured++ < 4) {
+        char name[100];
+        snprintf(name, sizeof(name), "host-results/top-band-%u.ppm", s_frames);
+        save_ppm(name);
+      }
+    }
+  }
+#endif
   uint64_t now;
   (void) p;
   (void) cycles;
   s_frames++;
+#ifdef BEEBJIT_TOUCH_KEYS_TEST
+  if(s_touch_commands && s_frames==s_touch_at) api_touch_keys(s_touch_commands);
+  if(s_touch_keys || s_web_keys) api_frame();
+#endif
+#if BEEBJIT_NULA_PALETTE_EXPERIMENT
+  if(s_do_frame_trace && s_frames>=1500){
+   uint32_t h=2166136261u;
+   for(unsigned y=0;y<256;y++)for(unsigned x=0;x<480;x++)h=(h^s_rgb[y][x])*16777619u;
+   printf("RGB_FRAME %u %08x\n",s_frames,h);
+  }
+#endif
   if (s_num_keys != 0) {
     }
   if (s_do_frame_crc) {
@@ -437,6 +585,37 @@ print_mode7(struct bbc_struct* p_bbc) {
   (void) printf("+----------------------------------------+\n");
 }
 
+#if BEEBJIT_NULA_HOST_TEST
+extern uint32_t render_nula_test_palette(struct render_struct*, unsigned);
+extern uint8_t render_nula_test_mapping(struct render_struct*, unsigned);
+static void nula_control_self_test(void) {
+ struct video_struct* v=bbc_get_video(s_p_bbc);
+ struct render_struct* r=bbc_get_render(s_p_bbc);
+ bbc_set_nula(s_p_bbc,1);
+ for(unsigned command=0x40;command<=0x4f;command++){
+  video_ula_write(v,1,0x35);
+  video_ula_write(v,3,0x9a);video_ula_write(v,3,0xbc);
+  video_ula_write(v,3,0x1f); /* Incomplete pair must be discarded. */
+  video_ula_write(v,2,command);
+#if BEEBJIT_RENDER_WIRE
+  beebjit_wire_sync();
+#endif
+  for(unsigned i=0;i<16;i++){
+   uint32_t expected=i<8 ? 0xff000000u | ((i&1)?0xff0000:0) | ((i&2)?0xff00:0) | ((i&4)?0xff:0) : 0;
+   if(render_nula_test_palette(r,i)!=expected) {printf("reset %x slot %u got %08x expected %08x\n",command,i,render_nula_test_palette(r,i),expected);fflush(stdout);}
+   assert(render_nula_test_palette(r,i)==expected);
+  }
+  assert(render_nula_test_mapping(r,3)==5);
+  video_ula_write(v,3,0x2a);video_ula_write(v,3,0xbc);
+#if BEEBJIT_RENDER_WIRE
+  beebjit_wire_sync();
+#endif
+  assert(render_nula_test_palette(r,2)==0xffaabbccu);
+ }
+ puts("PASS: all 16 reset command variants; defaults; preserved mapping; discarded partial pairs; ordered wire updates");
+}
+#endif
+
 int
 main(int argc, char** argv) {
   int i;
@@ -449,30 +628,56 @@ main(int argc, char** argv) {
   size_t big_peak;
   size_t small_total;
   struct beebjit_embedded_config config;
+  uint64_t soft_reset_cycle = 0;
   int do_mode7 = 0;
+  int do_nula = 0;
+  int nula_self_test = 0;
   int render_mode = 2;
   const char* p_ppm = NULL;
+  const char* p_memory_out = NULL;
   uint32_t num_discs = 0;
+  int write_disc = 0;
   const char* p_unit = harness_host_cycles_unit();
 
   (void) memset(&config, '\0', sizeof(config));
+  for(int bank=4;bank<=7;bank++)config.is_sideways_ram[bank]=1;
   config.p_os_rom = "roms/os/os12.rom";
   config.p_rom_names[15] = "roms/general/basic2.rom";
-  config.p_rom_names[14] = "roms/general/dfs09.rom";
+  config.p_rom_names[14] = "roms/general/dfs12.rom";
   config.p_opt_flags = "video:border-chars=0,video:no-deinterlace-bitmap";
   config.p_log_flags = "";
 
   for (i = 1; i < argc; ++i) {
     const char* p_arg = argv[i];
     int has_1 = ((i + 1) < argc);
+#ifdef BEEBJIT_TOUCH_KEYS_TEST
+    if (has_1 && !strcmp(p_arg,"-touch-commands")) {s_touch_keys=1;s_touch_commands=argv[++i];continue;}
+    if (has_1 && !strcmp(p_arg,"-touch-at")) {s_touch_at=strtoul(argv[++i],NULL,0);continue;}
+    if (!strcmp(p_arg,"-touch-keys")) {s_touch_keys=1;continue;}
+    if (!strcmp(p_arg,"-web-keys")) {s_web_keys=1;continue;}
+#endif
     if (has_1 && !strcmp(p_arg, "-cycles")) {
       config.stop_cycles = strtoull(argv[++i], NULL, 0);
+    } else if (!strcmp(p_arg, "-legacy-golden-fixture")) {
+      /* Fixed inputs used by the historical pixel and frame references. */
+      for (int bank = 4; bank <= 7; ++bank) config.is_sideways_ram[bank] = 0;
+      config.p_rom_names[14] = "roms/general/dfs09.rom";
     } else if (has_1 && !strcmp(p_arg, "-os")) {
       config.p_os_rom = argv[++i];
     } else if (((i + 2) < argc) && !strcmp(p_arg, "-rom")) {
       int slot = (int) strtol(argv[i + 1], NULL, 16);
       config.p_rom_names[slot & 15] = argv[i + 2];
       i += 2;
+    }
+#ifdef BEEBJIT_TEST_ALLOC_LIMIT
+    else if (has_1 && !strcmp(p_arg, "-small-limit")) {
+      beebjit_test_small_limit = strtoul(argv[++i], NULL, 0);
+    }
+#endif
+    else if (!strcmp(p_arg, "-write-disc")) {
+      write_disc = 1;
+    } else if (has_1 && !strcmp(p_arg, "-big-limit")) {
+      s_big_limit = strtoul(argv[++i], NULL, 0);
     } else if (has_1 && !strcmp(p_arg, "-disc")) {
       if (num_discs < k_beebjit_embedded_max_discs) {
         config.p_disc_names[num_discs++] = argv[i + 1];
@@ -480,6 +685,12 @@ main(int argc, char** argv) {
       ++i;
     } else if (has_1 && !strcmp(p_arg, "-ppm")) {
       p_ppm = argv[++i];
+    } else if (has_1 && !strcmp(p_arg, "-hard-reset-cycle")) {
+      s_reset_hard=1; soft_reset_cycle = strtoull(argv[++i],NULL,0);
+    } else if (has_1 && !strcmp(p_arg, "-soft-reset-cycle")) {
+      soft_reset_cycle = strtoull(argv[++i],NULL,0);
+    } else if (has_1 && !strcmp(p_arg, "-memory-out")) {
+      p_memory_out = argv[++i];
     } else if (!strcmp(p_arg, "-jit")) {
       config.cpu_mode = k_cpu_mode_jit;
 #if BEEBJIT_ASM_THUMB2
@@ -494,6 +705,8 @@ main(int argc, char** argv) {
     } else if (has_1 && !strcmp(p_arg, "-type")) {
       s_p_type = argv[++i];
       config.terminal_flag = 1;
+    } else if (has_1 && !strcmp(p_arg, "-key-hold")) {
+      s_key_hold_frames = strtoul(argv[++i], NULL, 0);
     } else if (has_1 && !strcmp(p_arg, "-keys")) {
       parse_keys(argv[++i]);
     } else if (has_1 && !strcmp(p_arg, "-type-after")) {
@@ -532,6 +745,10 @@ main(int argc, char** argv) {
       render_mode = 0;
     } else if (!strcmp(p_arg, "-null-rows")) {
       render_mode = 1;
+    } else if (!strcmp(p_arg, "-nula-self-test")) {
+      nula_self_test = 1;
+    } else if (!strcmp(p_arg, "-nula")) {
+      do_nula = 1;
     } else if (!strcmp(p_arg, "-mode7")) {
       do_mode7 = 1;
     } else if (!strcmp(p_arg, "-log-allocs")) {
@@ -561,6 +778,9 @@ main(int argc, char** argv) {
   beebjit_panel_init(&s_panel, s_fb, k_beebjit_panel_rows);
   if (render_mode == 2) {
     config.p_row_callback = beebjit_panel_row;
+#if BEEBJIT_NULA_PALETTE_EXPERIMENT
+    config.p_row_callback = nula_capture_row;
+#endif
     config.p_row_callback_object = &s_panel;
     /* As on the Presto (its row goes to the panel by DMA). */
     config.is_row_double_buffered = 1;
@@ -578,7 +798,34 @@ main(int argc, char** argv) {
     (void) printf("create failed\n");
     return 1;
   }
+#if BEEBJIT_NULA_HOST_TEST
+  if(nula_self_test){nula_control_self_test();return 0;}
+#else
+  if(nula_self_test){puts("NuLA self-test was not compiled in");return 1;}
+#endif
+  if (do_nula) bbc_set_nula(s_p_bbc, 1);
+#if BEEBJIT_NULA_FIRMWARE_BRIDGE_TEST
+  for(unsigned y=0;y<480;y++)host_packed_rows[y]=(const uint16_t*)host_packed_cache[y*256/480];
+  beeb_nula_output_init(bbc_get_render(s_p_bbc),host_packed_rows,NULL);
+#elif BEEBJIT_NULA_INDEXED_EXPERIMENT
+  /* Existing RGB reference runs explicitly exercise the indexed output. */
+  if (do_nula) {
+#if BEEBJIT_RENDER_WIRE
+    beebjit_wire_sync();
+#endif
+    render_nula_enable_indexed(bbc_get_render(s_p_bbc));
+  }
+#endif
+  if (write_disc) {
+    assert(num_discs > 0);
+    bbc_replace_disc(s_p_bbc, config.p_disc_names[0], 0, 1);
+  }
   keys_start();
+  if(soft_reset_cycle) {
+    struct timing_struct* t=bbc_get_timing(s_p_bbc);
+    s_reset_timer=timing_register_timer(t,"reset_test",soft_reset_test,NULL);
+    timing_start_timer_with_value(t,s_reset_timer,soft_reset_cycle);
+  }
   beebjit_embedded_get_alloc_stats(&big_used, &big_peak, &small_total);
   (void) printf("memory after create: heap %u, small allocs %u, "
                 "big region %u\n",
@@ -594,10 +841,33 @@ main(int argc, char** argv) {
   /* Draw what's still queued. */
   beebjit_wire_sync();
 #endif
+#if BEEBJIT_BANK_CACHE
+  jit_bank_report(bbc_get_cpu_driver(s_p_bbc));
+#endif
+#if BEEBJIT_BANK_INTERPRET
+  struct memory_access* access=bbc_get_cpu_driver(s_p_bbc)->p_extra->p_memory_access;
+  printf("bank policy: hot=%u entries=%u cooldowns=%u\n", access->bank_hot,
+         access->bank_hot_entries, access->bank_cool_entries);
+#endif
   elapsed_us = (harness_host_time_us() - start_us);
   host_cycles = (harness_host_cycles() - start_cycles);
+#if BEEBJIT_NULA_HOST_TEST
+  if(do_nula){
+#if BEEBJIT_RENDER_WIRE
+    beebjit_wire_sync();
+#endif
+    printf("NULA_PALETTE");
+    for(unsigned i=0;i<16;i++)printf(" %08x",render_nula_test_palette(bbc_get_render(s_p_bbc),i));
+    printf("\n");
+  }
+#endif
   cycles = timing_get_total_timer_ticks(bbc_get_timing(s_p_bbc));
 
+  beebjit_embedded_get_alloc_stats(&big_used, &big_peak, &small_total);
+  printf("memory at end: big used %u peak %u small live %u heap %u\n",
+         (unsigned)big_used, (unsigned)big_peak, (unsigned)small_total,
+         (unsigned)harness_host_heap_used());
+  if(p_memory_out) { FILE* f=fopen(p_memory_out,"wb"); assert(f); for(unsigned a=0;a<65536;a++) { uint8_t v=bbc_read_mapped_byte(s_p_bbc,a); fwrite(&v,1,1,f); } fclose(f); }
   if (s_do_frame_trace) {
     /* The 6502's RAM at the end, at the same instant whatever was drawn. */
     const uint8_t* p_mem = bbc_get_mem_read(s_p_bbc);
@@ -654,6 +924,14 @@ main(int argc, char** argv) {
     (void) printf("\n");
   }
 #endif
+#if BEEBJIT_NULA_PACKED_PROBE
+  printf("PACKED_PROBE rows=%llu exact=%llu raster_fallback=%llu tag_fallback=%llu\n",
+         packed_probe_rows,packed_probe_ok,packed_probe_mixed,packed_probe_tags);
+  printf("PACKED_TRIPLES exact=%llu\n",packed_probe_triples);
+#endif
+#if BEEBJIT_NULA_FIRMWARE_BRIDGE_TEST
+  printf("PACKED_CACHE writes=%u fallback=%u\n",fb.packed_writes,fb.rgb_writes);
+#endif
   if (s_do_frame_crc) {
     (void) printf("frame hash over %u frames: %08lx\n",
                   s_frames,
@@ -679,6 +957,14 @@ main(int argc, char** argv) {
   }
   if (p_ppm != NULL) {
     save_ppm(p_ppm);
+#if BEEBJIT_NULA_PALETTE_EXPERIMENT
+    char name[1024];snprintf(name,sizeof name,"%s.rgb.ppm",p_ppm);
+    FILE* rgb=fopen(name,"wb");assert(rgb);fprintf(rgb,"P6\n480 256\n255\n");
+    for(unsigned y=0;y<256;y++)for(unsigned x=0;x<480;x++){
+      unsigned v=s_rgb[y][x],r=v>>11,g=(v>>5)&63,b=v&31;unsigned char c[3]={(r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2)};fwrite(c,1,3,rgb);
+    }
+    fclose(rgb);
+#endif
   }
   return 0;
 }

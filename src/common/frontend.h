@@ -16,6 +16,7 @@ extern "C" {
 void frontend_init(void);       // once the machine is set up
 void frontend_poll(void);
 void frontend_frame(void);
+void frontend_account_pause(uint64_t us);
 
 // the chip's temperature, in hundredths of a degree (the RP2350's sensor)
 int frontend_temp_centi(void);

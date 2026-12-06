@@ -43,7 +43,7 @@ CFLAGS="$ARCHFLAGS \
   -DBEEBJIT_NO_MMU=1 -DBEEBJIT_MALLOC=beebjit_embedded_malloc \
   -DBEEBJIT_ALLOC_CALLER=beebjit_embedded_alloc_caller \
   -DBEEBJIT_REALLOC=beebjit_embedded_realloc -DBEEBJIT_FREE=beebjit_embedded_free \
-  -DBEEBJIT_HEADLESS=1 ${ASMFLAGS} -DBEEBJIT_RENDER_PACKED4=${PACKED4:-1} -DBEEBJIT_INTERP_COUNTDOWN32=1 -DBEEBJIT_VIDEO_FAST_RUNS=1 -DBEEBJIT_RENDER_WIRE=${WIRE:-0} ${EXTRA_CFLAGS} \
+  -DBEEBJIT_TRY_MALLOC_BIG=beebjit_embedded_try_malloc_big -DBEEBJIT_HEADLESS=1 ${ASMFLAGS} -DBEEBJIT_RENDER_PACKED4=${PACKED4:-1} -DBEEBJIT_INTERP_COUNTDOWN32=1 -DBEEBJIT_VIDEO_FAST_RUNS=1 -DBEEBJIT_RENDER_WIRE=${WIRE:-0} ${EXTRA_CFLAGS} \
   -I$ROOT/src/cores/beebjit -I$HERE/.."
 
 SOURCES=$(grep -v '^#' "$HERE/../beebjit_sources.txt")
@@ -65,5 +65,9 @@ for f in os_embedded.c beebjit_embedded.c beebjit_panel.c beebjit_wire.c harness
 done
 wait
 
-$CC $CFLAGS $LDFLAGS -Wl,--gc-sections -o "$OUT/harness" $OBJS -lm
+GC_SECTIONS=-Wl,--gc-sections
+if [ "$TARGET" = native ] && [ "$(uname -s)" = Darwin ]; then
+  GC_SECTIONS=-Wl,-dead_strip
+fi
+$CC $CFLAGS $LDFLAGS $GC_SECTIONS -o "$OUT/harness" $OBJS -lm
 if [ "$TARGET" = native ]; then size "$OUT/harness"; else arm-none-eabi-size "$OUT/harness"; fi
