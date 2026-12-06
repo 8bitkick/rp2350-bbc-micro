@@ -1,8 +1,8 @@
-#if NIMBUS_TEST
 #if PRESTO_NULA_DISPLAY_EXPERIMENT
 #include "nula/output.h"
 #endif
 
+#if NIMBUS_TEST
 #include "controller.h"
 #endif
 /*
