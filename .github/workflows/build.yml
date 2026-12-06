@@ -45,7 +45,7 @@ jobs:
           path: deps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
       - name: Fetch the toolchain, the SDK and Elite
-        run: scripts/setup.sh --no-build
+        run: scripts/setup.sh --no-build --beeb
       - name: Blank system files and the Master's disc
         run: |
           scripts/blank-system-files.sh
@@ -88,7 +88,7 @@ jobs:
         with:
           path: deps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/setup.sh') }}
-      - run: scripts/setup.sh --no-build
+      - run: scripts/setup.sh --no-build --beeb
       - name: Blank system files and the Master's disc
         run: |
           scripts/blank-system-files.sh
@@ -141,7 +141,7 @@ jobs:
         if: steps.sys.outputs.ok == '1' && matrix.target == 'qemu'
         run: |
           sudo apt-get update && sudo apt-get install -y qemu-system-arm ninja-build
-          scripts/setup.sh --no-build
+          scripts/setup.sh --no-build --beeb
       - name: Build and test (interpreter, then the JIT)
         if: steps.sys.outputs.ok == '1'
         timeout-minutes: 60
