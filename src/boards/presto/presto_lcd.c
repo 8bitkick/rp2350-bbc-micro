@@ -14,7 +14,12 @@
 #include "hardware/pwm.h"
 #include "hardware/clocks.h"
 #include "hardware/sync.h"
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+#include "hardware/structs/qmi.h"
+#include "hardware/structs/xip_ctrl.h"
+#endif
 #include "board.h"
+#include "presto_nula_display.h"
 
 #ifndef PRESTO_LCD_TIMING_DMA
 #define PRESTO_LCD_TIMING_DMA 1
@@ -22,6 +27,21 @@
 
 #include "st7701_parallel.pio.h"
 #include "st7701_timing.pio.h"
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+#if !MACHINE_BEEB || !PRESTO_LCD_TIMING_DMA
+#error NuLA display switching requires BBC and timing DMA
+#endif
+#include "st7701_nula_rgb565.pio.h"
+_Static_assert(sizeof(st7701_nula_rgb565_program_instructions)<=sizeof(st7701_rgbe_program_instructions), "RGB program must fit reserved classic instruction space");
+static bool nula_rgb565, nula_switch_pending, nula_switch_rgb565;
+static uint display_owner_core;
+static bool display_initialized;
+#define DISPLAY_ROW_WORDS (nula_rgb565 ? (BOARD_DISPLAY_WIDTH/2+1) : BOARD_DISPLAY_ROW_WORDS)
+#define DISPLAY_ROW_START (nula_rgb565 ? st7701_nula_rgb565_offset_row_start : st7701_rgbe_offset_row_start)
+#else
+#define DISPLAY_ROW_WORDS BOARD_DISPLAY_ROW_WORDS
+#define DISPLAY_ROW_START st7701_rgbe_offset_row_start
+#endif
 
 #define LCD_SPI         spi1
 #define LCD_CS          28
@@ -112,7 +132,7 @@ static uint32_t __not_in_flash_func(timing_word)(uint row, uint phase) {
 // channel streams this table into it and a second channel restarts it at the end of each frame
 static uint32_t timing_table[TIMING_V_FRONT * 4];
 static const uint32_t *timing_table_addr = timing_table;
-static uint timing_dma, timing_dma2;
+static uint timing_dma, timing_dma2, timing_offset;
 #else
 static uint16_t timing_row, timing_phase;
 
@@ -144,6 +164,15 @@ static void __not_in_flash_func(sm_exec)(uint instr) {
 }
 
 static void __not_in_flash_func(load_colours)(void) {
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    if (nula_rgb565) {
+        pio_sm_put(lcd_pio, parallel_sm, BOARD_DISPLAY_WIDTH - 1);
+        sm_exec(pio_encode_pull(false, true));
+        sm_exec(pio_encode_mov(pio_y, pio_osr));
+        sm_exec(pio_encode_out(pio_null, 32));
+        return;
+    }
+#endif
     static const uint8_t to[3] = {pio_x, pio_y, pio_isr};
     static const uint16_t rgb[3] = {0xf800, 0x07e0, 0x001f};
     for (int i = 0; i < 3; i++) {
@@ -172,14 +201,212 @@ static uint frame_dma, frame_dma2;
 static const uint16_t *const *volatile row_table_1;    // &row_table[1], for frame_dma
 #endif
 
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+static spin_lock_t *nula_cache_lock;
+uint32_t __not_in_flash_func(board_nula_cache_lock)(void){return spin_lock_blocking(nula_cache_lock);}
+void __not_in_flash_func(board_nula_cache_unlock)(uint32_t irq){spin_unlock(nula_cache_lock,irq);}
+void board_display_nula_reader(int (*reader)(unsigned,void*));
+#endif
+
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+/* PSRAM is read by the CPU ahead of scanout; display DMA sees only SRAM.
+ * The 256 source rows stretch to 480 LCD rows. Repeated LCD rows share a
+ * buffered source row, so each source row is copied once, not once per LCD
+ * line. Retire it only after its LAST LCD use completes. A late refill skips
+ * endangered slots and resumes ahead of scanout rather than stopping a frame.
+ * IRQ2 is separate from the audio IRQ1. */
+#define NULA_SOURCE_ROWS 256
+static inline unsigned nula_source_row(unsigned lcd_row) {
+    return lcd_row*NULA_SOURCE_ROWS/BOARD_DISPLAY_HEIGHT;
+}
+static inline unsigned nula_first_lcd_row(unsigned source_row) {
+    return (source_row*BOARD_DISPLAY_HEIGHT+NULA_SOURCE_ROWS-1)/NULA_SOURCE_ROWS;
+}
+#define NULA_SCAN_ROWS 8
+#define NULA_SCAN_WORDS (BOARD_DISPLAY_WIDTH / 2 + 1)
+static uint32_t nula_scan_pixels[NULA_SCAN_ROWS][NULA_SCAN_WORDS];
+static uint32_t nula_copy_row[NULA_SCAN_WORDS];
+static const uint16_t *nula_scan_rows[BOARD_DISPLAY_HEIGHT + 1];
+static const uint16_t *const *nula_source_rows;
+static int nula_completed = -1;
+static int (*nula_reader)(unsigned,void*);
+void board_display_nula_reader(int (*reader)(unsigned,void*)){nula_reader=reader;}
+static uint32_t nula_packed_reads,nula_rgb_reads;
+static void nula_read_source(unsigned row,uint32_t out[NULA_SCAN_WORDS]){
+ if(nula_reader){if(nula_reader(row,out))nula_packed_reads++;else nula_rgb_reads++;out[240]=0;}
+ else memcpy(out,nula_source_rows[nula_first_lcd_row(row)],NULA_SCAN_WORDS*sizeof(uint32_t));
+}
+static uint32_t nula_refill_misses, nula_copy_max_us, nula_refill_calls, nula_commit_max_us;
+/* Sample one IRQ per 64, changing phase each 64-IRQ group to avoid always
+ * measuring the same repeated row. Unsigned sums wrap; compare short deltas. */
+static bool nula_measure;
+static struct {
+    uint32_t irqs, samples, irq_us, read_us, commit_us, rows, read_max_us;
+    uint32_t prefills, prefill_us;
+} nula_perf;
+
+static void __not_in_flash_func(nula_prefill)(void) {
+    if (!nula_rgb565) return;
+    uint32_t perf_begin=time_us_32();
+    for (uint i=0;i<NULA_SCAN_ROWS;i++)
+        nula_read_source(i,nula_scan_pixels[i]);
+    nula_perf.prefills++;nula_perf.prefill_us+=time_us_32()-perf_begin;
+    nula_completed=-1;
+    dma_irqn_acknowledge_channel(2,lcd_dma2);
+}
+
+/* Current source row being read by DMA, or 256 at the NULL sentinel.
+ * Pointer-loader IRQ is raised after its read pointer has advanced. */
+static inline unsigned nula_active_source(void) {
+    uintptr_t ptr=dma_hw->ch[lcd_dma2].read_addr;
+    uintptr_t base=(uintptr_t)row_table;
+    if (ptr<base+sizeof(*row_table) || ptr>base+(BOARD_DISPLAY_HEIGHT+1)*sizeof(*row_table))
+        return NULA_SOURCE_ROWS;
+    return nula_source_row((unsigned)((ptr-base)/sizeof(*row_table))-1);
+}
+
+static void __not_in_flash_func(nula_refill_body)(void) {
+    if (!dma_irqn_get_channel_status(2,lcd_dma2)) return;
+    dma_irqn_acknowledge_channel(2,lcd_dma2);
+    if (!nula_rgb565) return;
+    int completed=(int)nula_active_source()-1;
+    if (completed<=nula_completed) return; /* includes repeated LCD rows */
+    uint32_t begin=time_us_32();
+    while (nula_completed<completed) {
+        unsigned target=(unsigned)++nula_completed+NULA_SCAN_ROWS;
+        if (target>=NULA_SOURCE_ROWS) continue;
+        /* PSRAM may stall arbitrarily. Fetch into a spare SRAM row first;
+         * only publish if the target remains ahead after that fetch. */
+        if (target<nula_active_source()+3) {
+            nula_refill_misses++;
+            continue;
+        }
+        uint32_t read_begin=nula_measure?time_us_32():0;
+        nula_read_source(target,nula_copy_row);
+        if(nula_measure){
+            uint32_t dt=time_us_32()-read_begin;
+            nula_perf.read_us+=dt;nula_perf.rows++;
+            if(dt>nula_perf.read_max_us)nula_perf.read_max_us=dt;
+        }
+        /* SRAM-only commit is short and cannot be interrupted after its
+         * deadline check. Two source rows leave at least one full LCD line
+         * period (~34us) even at the end of the current source row. */
+        uint32_t irq=save_and_disable_interrupts();
+        uint32_t commit_begin=time_us_32();
+        if(target>=nula_active_source()+2)
+            memcpy(nula_scan_pixels[target%NULA_SCAN_ROWS],nula_copy_row,sizeof nula_copy_row);
+        else nula_refill_misses++;
+        uint32_t commit_elapsed=time_us_32()-commit_begin;
+        if(commit_elapsed>nula_commit_max_us)nula_commit_max_us=commit_elapsed;
+        if(nula_measure)nula_perf.commit_us+=commit_elapsed;
+        restore_interrupts(irq);
+    }
+    uint32_t elapsed=time_us_32()-begin;
+    if(elapsed>nula_copy_max_us)nula_copy_max_us=elapsed;
+    nula_refill_calls++;
+}
+
+static void __not_in_flash_func(nula_refill_isr)(void) {
+    uint32_t seq=++nula_perf.irqs;
+    nula_measure=(seq&63u)==((seq>>6)&63u);
+    uint32_t begin=nula_measure?time_us_32():0;
+    nula_refill_body();
+    if(nula_measure){nula_perf.samples++;nula_perf.irq_us+=time_us_32()-begin;}
+    nula_measure=false;
+}
+
+#endif
+
 // Called only in the vertical blank interrupt, before frame DMA starts.
 static void __not_in_flash_func(publish_rows)(void) {
     const uint16_t *const *rows=__atomic_exchange_n(&pending_rows,NULL,__ATOMIC_ACQUIRE);
     if(!rows)return;
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    if(nula_rgb565){nula_source_rows=rows;rows=nula_scan_rows;}
+    else nula_source_rows=NULL;
+#endif
     row_table=rows;
 #if PRESTO_LCD_TIMING_DMA
     row_table_1=&rows[1];
     dma_hw->ch[frame_dma2].read_addr=(uintptr_t)&rows[0];
+#endif
+}
+
+// RP2350-E5: disabling just the row DMA is insufficient. The timing reload can
+// chain through frame_dma/frame_dma2 and write the row channel's trigger alias.
+// Quiesce the whole display graph before aborting any channel; an in-flight
+// write can still retire during abort, so rebuild pointers only after all aborts.
+static void __not_in_flash_func(restart_rows)(void) {
+    const uint channels[] = {
+#if PRESTO_LCD_TIMING_DMA
+        timing_dma, timing_dma2, frame_dma, frame_dma2,
+#endif
+        lcd_dma2, lcd_dma
+    };
+    for (uint i = 0; i < count_of(channels); i++)
+        hw_clear_bits(&dma_hw->ch[channels[i]].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    pio_sm_set_enabled(lcd_pio, parallel_sm, false);
+#if PRESTO_LCD_TIMING_DMA
+    pio_sm_set_enabled(timing_pio, timing_sm, false);
+#endif
+    for (uint i = 0; i < count_of(channels); i++) dma_channel_abort(channels[i]);
+
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    if(nula_switch_pending){
+        // The classic program's allocation remains reserved. The shorter RGB
+        // program replaces its instructions only while the entire graph is off.
+        const pio_program_t* program=nula_switch_rgb565?&st7701_nula_rgb565_program:&st7701_rgbe_program;
+        for(uint i=0;i<program->length;i++)lcd_pio->instr_mem[i]=program->instructions[i];
+        pio_sm_set_wrap(lcd_pio,parallel_sm,
+            nula_switch_rgb565?st7701_nula_rgb565_wrap_target:st7701_rgbe_wrap_target,
+            nula_switch_rgb565?st7701_nula_rgb565_wrap:st7701_rgbe_wrap);
+        nula_rgb565=nula_switch_rgb565;
+        nula_switch_pending=false;
+    }
+#endif
+    publish_rows();
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    nula_prefill();
+    dma_irqn_set_channel_enabled(2,lcd_dma2,nula_rgb565);
+    dma_irqn_acknowledge_channel(2,lcd_dma2);
+#endif
+    dma_channel_set_read_addr(lcd_dma2, &row_table[1], false);
+    dma_channel_set_trans_count(lcd_dma2, 1, false);
+    dma_channel_set_read_addr(lcd_dma, row_table[0], false);
+    dma_channel_set_trans_count(lcd_dma, DISPLAY_ROW_WORDS, false);
+    pio_sm_clear_fifos(lcd_pio, parallel_sm);
+    pio_sm_restart(lcd_pio, parallel_sm);
+    load_colours();
+    sm_exec(pio_encode_jmp(DISPLAY_ROW_START));
+    pio_interrupt_clear(lcd_pio, 0);
+    pio_interrupt_clear(lcd_pio, 4);
+#if PRESTO_LCD_TIMING_DMA
+    // Restart at line zero rather than resuming a possibly half-completed
+    // timing/frame chain. This changes timing only on an actual resync.
+    dma_channel_set_read_addr(timing_dma, timing_table, false);
+    dma_channel_set_trans_count(timing_dma, count_of(timing_table), false);
+    dma_channel_set_read_addr(timing_dma2, &timing_table_addr, false);
+    dma_channel_set_trans_count(timing_dma2, 1, false);
+    row_table_1 = &row_table[1];
+    dma_channel_set_read_addr(frame_dma, &row_table_1, false);
+    dma_channel_set_trans_count(frame_dma, 1, false);
+    dma_channel_set_read_addr(frame_dma2, &row_table[0], false);
+    dma_channel_set_trans_count(frame_dma2, 1, false);
+    pio_sm_clear_fifos(timing_pio, timing_sm);
+    pio_sm_restart(timing_pio, timing_sm);
+    pio_sm_exec(timing_pio, timing_sm, pio_encode_jmp(timing_offset + st7701_timing_wrap_target));
+    pio_interrupt_clear(lcd_pio, 1);
+#endif
+    // AL1_CTRL does not trigger a transfer. Arm every destination before either
+    // producer starts, with the new row table and PIO state already published.
+    for (uint i = 0; i < count_of(channels); i++)
+        hw_set_bits(&dma_hw->ch[channels[i]].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    pio_sm_set_enabled(lcd_pio, parallel_sm, true);
+    dma_channel_start(lcd_dma);
+#if PRESTO_LCD_TIMING_DMA
+    frame_time_us = time_us_32() + (TIMING_V_BACK * line_ns) / 1000;
+    dma_channel_start(timing_dma);
+    pio_sm_set_enabled(timing_pio, timing_sm, true);
 #endif
 }
 
@@ -212,34 +439,18 @@ static void __not_in_flash_func(frame_start_isr)(void) {
         if (!dma_channel_is_busy(lcd_dma) && dma_hw->ch[lcd_dma2].read_addr == (uintptr_t) &row_table[BOARD_DISPLAY_HEIGHT + 1] &&
             pio_sm_is_tx_fifo_empty(lcd_pio, parallel_sm)) {
             publish_rows();
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+            nula_prefill();
+#endif
             __sev();
             return;
         }
         resyncs++;
-        dma_channel_abort(lcd_dma2);
-        dma_channel_abort(lcd_dma);
-        dma_channel_wait_for_finish_blocking(lcd_dma);
-        pio_sm_set_enabled(lcd_pio, parallel_sm, false);
-        pio_sm_clear_fifos(lcd_pio, parallel_sm);
-        pio_sm_restart(lcd_pio, parallel_sm);
-        load_colours();
-        sm_exec(pio_encode_jmp(st7701_rgbe_offset_row_start));
-        pio_sm_set_enabled(lcd_pio, parallel_sm, true);
-        publish_rows();
+        restart_rows();
 #else
         // (the timing from an interrupt too: the rows restarted here, each frame)
         frame_time_us = now + display_offset_us;
-        dma_channel_abort(lcd_dma);
-        dma_channel_wait_for_finish_blocking(lcd_dma);
-        pio_sm_set_enabled(lcd_pio, parallel_sm, false);
-        pio_sm_clear_fifos(lcd_pio, parallel_sm);
-        pio_sm_restart(lcd_pio, parallel_sm);
-        load_colours();
-        sm_exec(pio_encode_jmp(st7701_rgbe_offset_row_start));
-        pio_sm_set_enabled(lcd_pio, parallel_sm, true);
-        publish_rows();
-        dma_hw->ch[lcd_dma2].read_addr = (uintptr_t) &row_table[1];
-        dma_channel_set_read_addr(lcd_dma, row_table[0], true);
+        restart_rows();
 #endif
         __sev();
     }
@@ -329,7 +540,10 @@ void board_display_init(const uint16_t *const *rows) {
 
     parallel_sm = pio_claim_unused_sm(lcd_pio, true);
     timing_sm = pio_claim_unused_sm(timing_pio, true);
-    uint timing_offset = pio_add_program(timing_pio, &st7701_timing_program);
+#if !PRESTO_LCD_TIMING_DMA
+    uint timing_offset;
+#endif
+    timing_offset = pio_add_program(timing_pio, &st7701_timing_program);
     // the pixel program has PIO1 to itself, at offset 0 (it jumps to absolute addresses). Never
     // panic here: this runs on core 1 while core 0 waits for it, so the board would just hang
     rgbe_ok = pio_can_add_program_at_offset(lcd_pio, &st7701_rgbe_program, 0);
@@ -407,6 +621,15 @@ void board_display_init(const uint16_t *const *rows) {
     channel_config_set_read_increment(&dc, true);
     dma_channel_configure(lcd_dma2, &dc, &dma_hw->ch[lcd_dma].al3_read_addr_trig, &row_table[BOARD_DISPLAY_HEIGHT + 1], 1, false);
 
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    for(uint i=0;i<BOARD_DISPLAY_HEIGHT;i++)nula_scan_rows[i]=(const uint16_t*)nula_scan_pixels[nula_source_row(i)%NULA_SCAN_ROWS];
+    nula_scan_rows[BOARD_DISPLAY_HEIGHT]=NULL;
+    nula_cache_lock=spin_lock_instance(spin_lock_claim_unused(true));
+    irq_set_exclusive_handler(DMA_IRQ_2,nula_refill_isr);
+    /* Equal priority prevents frame restart preempting a refill midway. */
+    irq_set_priority(DMA_IRQ_2,0x40);
+    irq_set_enabled(DMA_IRQ_2,true);
+#endif
     lcd_panel_init();
 
 #if PRESTO_LCD_TIMING_DMA
@@ -459,10 +682,17 @@ void board_display_init(const uint16_t *const *rows) {
 
     sleep_ms(50);
     board_display_backlight(255);
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    display_owner_core=get_core_num();
+    display_initialized=true;
+#endif
 }
 
 const uint16_t *const *board_display_get_rows(void) {
     const uint16_t *const *pending=__atomic_load_n(&pending_rows,__ATOMIC_ACQUIRE);
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    if(nula_rgb565)return pending?pending:nula_source_rows;
+#endif
     return pending?pending:row_table;
 }
 
@@ -470,12 +700,44 @@ void board_display_set_rows(const uint16_t *const *rows) {
     __atomic_store_n(&pending_rows,rows,__ATOMIC_RELEASE);
 }
 
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+/* Experimental synchronous ownership transfer. The caller must have stopped
+ * rendering and serialized all row-table publishers. Never call from an ISR
+ * or a different core. rows and its pixels must remain alive until a later
+ * successful transfer. No allocation and no SRAM fallback occurs here. */
+bool board_display_switch_nula(bool rgb565,const uint16_t* const* rows){
+    if(!display_initialized || !rgbe_ok || get_core_num()!=display_owner_core ||
+       __get_current_exception() || !rows || rows[BOARD_DISPLAY_HEIGHT]!=NULL)return false;
+    for(uint i=0;i<BOARD_DISPLAY_HEIGHT;i++)if(!rows[i] || ((uintptr_t)rows[i]&3))return false;
+    /* The caller supplies the documented 256-to-480 row map. Reject any
+     * other layout before touching display ownership. */
+    if(rgb565)for(uint i=0;i<BOARD_DISPLAY_HEIGHT;i++)
+        if(rows[i]!=rows[nula_first_lcd_row(nula_source_row(i))])return false;
+    uint32_t irq=save_and_disable_interrupts();
+    nula_switch_rgb565=rgb565;
+    nula_switch_pending=true;
+    __atomic_store_n(&pending_rows,rows,__ATOMIC_RELEASE);
+    restart_rows();
+    restore_interrupts(irq);
+    return true; // all old reads were aborted before new descriptors were armed
+}
+#endif
+
 // a pixel code -> RGB565
 static uint16_t rgb_for(uint code) {
     return (uint16_t) ((code & 4 ? 0xf800 : 0) | (code & 2 ? 0x07e0 : 0) | (code & 1 ? 0x001f : 0));
 }
 
 const uint16_t *board_display_row_rgb565(int row, uint16_t *buf) {
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+    if (nula_rgb565) {
+        if (nula_reader) nula_reader(nula_source_row((unsigned)row), buf);
+        else memcpy(buf, nula_source_rows[row], BOARD_DISPLAY_WIDTH * sizeof(*buf));
+        for (int x = 0; x < BOARD_DISPLAY_WIDTH; x++)
+            buf[x] = __builtin_bswap16((uint16_t)pins_for(buf[x]));
+        return buf;
+    }
+#endif
     // expand a row to what the panel shows, as byte swapped RGB565
     const uint32_t *src = (const uint32_t *) row_table[row];
     for (int x = 0; x < BOARD_DISPLAY_WIDTH; x++)
@@ -531,3 +793,28 @@ void board_display_debug(void) {
            (uint) dma_hw->ch[lcd_dma].read_addr, dma_channel_is_busy(lcd_dma), (uint) frame_count);
     hw_set_bits(&lcd_pio->fdebug, 1u << (PIO_FDEBUG_TXSTALL_LSB + parallel_sm));
 }
+
+#if PRESTO_NULA_RUNTIME_DIAG
+void board_nula_display_diag(uint32_t out[8]) {
+ out[0]=nula_rgb565;out[1]=resyncs;out[2]=missed_frames;out[3]=late_max_us;
+ out[4]=nula_refill_misses;out[5]=nula_copy_max_us;out[6]=nula_refill_calls;out[7]=nula_commit_max_us;
+}
+#endif
+
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+void board_nula_perf_json(char *out,uint32_t size) {
+    /* Only the small snapshot is interrupt-masked, never formatting. Core 0
+     * owns these counters; API status is called on that same core. */
+    uint32_t irq=save_and_disable_interrupts();
+    typeof(nula_perf) p=nula_perf;
+    uint32_t now=time_us_32();
+    restore_interrupts(irq);
+    snprintf(out,size,",\"nula_perf\":{\"version\":2,\"time_us\":%lu,\"irq_calls\":%lu,\"samples\":%lu,\"irq_us\":%lu,\"read_us\":%lu,\"commit_us\":%lu,\"rows\":%lu,\"read_max_us\":%lu,\"prefills\":%lu,\"prefill_us\":%lu,\"m0\":[%lu,%lu,%lu],\"m1\":[%lu,%lu,%lu],\"xip_ctrl\":%lu,\"packed_reads\":%lu,\"rgb_reads\":%lu}",
+      (unsigned long)now,(unsigned long)p.irqs,(unsigned long)p.samples,(unsigned long)p.irq_us,
+      (unsigned long)p.read_us,(unsigned long)p.commit_us,(unsigned long)p.rows,(unsigned long)p.read_max_us,
+      (unsigned long)p.prefills,(unsigned long)p.prefill_us,
+      (unsigned long)qmi_hw->m[0].timing,(unsigned long)qmi_hw->m[0].rfmt,(unsigned long)qmi_hw->m[0].rcmd,
+      (unsigned long)qmi_hw->m[1].timing,(unsigned long)qmi_hw->m[1].rfmt,(unsigned long)qmi_hw->m[1].rcmd,
+      (unsigned long)xip_ctrl_hw->ctrl,(unsigned long)nula_packed_reads,(unsigned long)nula_rgb_reads);
+}
+#endif

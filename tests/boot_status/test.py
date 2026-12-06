@@ -59,6 +59,7 @@ static bool machine_view_owns_touch(void){return false;}
 static bool system_launched(void){return launched;}
 static bool api_call(const char *name,api_req_t *r){if(!strcmp(name,"keys"))assert(!captured&&!render_held&&!muted);snprintf(last_command,sizeof last_command,"%s",name);snprintf(last_args,sizeof last_args,"%s",r->args);snprintf(switched,sizeof switched,"%s",r->args);r->code=switch_ok?200:500;return true;}
 
+static void api_touch_keys(const char *keys){api_req_t r={.args=keys};api_call("keys",&r);}
 static char loaded[256];
 static bool controller_menu_state(unsigned *d,bool *f){*d=joystick_online?joystick_directions:0;*f=joystick_online&&joystick_fire;return joystick_online;}
 static void controller_menu_capture(bool c){captured=c;}

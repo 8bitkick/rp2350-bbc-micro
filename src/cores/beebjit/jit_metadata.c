@@ -20,6 +20,8 @@ struct jit_metadata {
   void* p_jit_ptr_dynamic;
   uint32_t* p_jit_ptrs;
   int32_t code_blocks[k_6502_addr_space_size];
+  /* Conservative: a clear page has only no-code pointers and -1 blocks. */
+  uint8_t range_dirty[k_6502_addr_space_size / 256];
 };
 
 struct jit_metadata*
@@ -179,6 +181,7 @@ jit_metadata_set_jit_ptr(struct jit_metadata* p_metadata,
                          uint16_t addr_6502,
                          uint32_t jit_ptr) {
   p_metadata->p_jit_ptrs[addr_6502] = jit_ptr;
+  p_metadata->range_dirty[addr_6502 >> 8] = 1;
   /* Stores only look up JIT code to invalidate in pages that have had some. */
   if (jit_ptr != (uint32_t) (uintptr_t) p_metadata->p_jit_ptr_no_code) {
     g_bbc_page_flags[addr_6502 >> 8] |= k_bbc_page_flag_code;
@@ -190,6 +193,7 @@ jit_metadata_make_jit_ptr_no_code(struct jit_metadata* p_metadata,
                                   uint16_t addr_6502) {
   uint32_t jit_ptr = (uint32_t) (uintptr_t) p_metadata->p_jit_ptr_no_code;
   p_metadata->p_jit_ptrs[addr_6502] = jit_ptr;
+  p_metadata->range_dirty[addr_6502 >> 8] = 1;
 }
 
 void
@@ -197,6 +201,7 @@ jit_metadata_make_jit_ptr_dynamic(struct jit_metadata* p_metadata,
                                   uint16_t addr_6502) {
   uint32_t jit_ptr = (uint32_t) (uintptr_t) p_metadata->p_jit_ptr_dynamic;
   p_metadata->p_jit_ptrs[addr_6502] = jit_ptr;
+  p_metadata->range_dirty[addr_6502 >> 8] = 1;
 }
 
 void
@@ -204,6 +209,7 @@ jit_metadata_set_code_block(struct jit_metadata* p_jit_metadata,
                             uint16_t addr_6502,
                             int32_t code_block) {
   p_jit_metadata->code_blocks[addr_6502] = code_block;
+  p_jit_metadata->range_dirty[addr_6502 >> 8] = 1;
 }
 
 void
@@ -236,3 +242,40 @@ jit_metadata_clear_block(struct jit_metadata* p_metadata, uint16_t addr_6502) {
                                                             i_addr_6502);
   } while (next_code_block_addr_6502 == code_block_addr_6502);
 }
+
+/* Same invalidation semantics as the old per-address loop in jit.c. Keep
+ * code patching inside its caller's start/finish-code-updates bracket.
+ * Only fully cleared pages lose their conservative dirty marker; partial
+ * ranges must not hide live metadata outside the range.
+ */
+void
+jit_metadata_invalidate_range(struct jit_metadata* m, uint16_t start,
+                              uint32_t len) {
+  uint32_t end = (uint32_t) start + len;
+  uint32_t no_code = (uint32_t) (uintptr_t) m->p_jit_ptr_no_code;
+  assert(end <= k_6502_addr_space_size);
+  for (uint32_t first = start; first < end;) {
+    uint32_t page = first >> 8;
+    uint32_t limit = (page + 1) << 8;
+    if (limit > end) limit = end;
+    if (m->range_dirty[page]) {
+      for (uint32_t i = first; i < limit; ++i) {
+        if (m->code_blocks[i] == (int32_t) i) {
+          uintptr_t ptr = (uintptr_t) m->p_jit_ptrs[i];
+          ptr |= (uintptr_t) m->p_jit_base;
+          asm_jit_invalidate_code_at((void*) ptr);
+        }
+        m->code_blocks[i] = -1;
+        m->p_jit_ptrs[i] = no_code;
+      }
+      if (!(first & 255) && !(limit & 255)) m->range_dirty[page] = 0;
+    }
+    first = limit;
+  }
+}
+
+uint32_t jit_metadata_get_raw_ptr(struct jit_metadata* m,uint16_t addr) { return m->p_jit_ptrs[addr]; }
+
+int jit_metadata_page_active(struct jit_metadata* m,uint8_t page) { return m->range_dirty[page]; }
+
+const uint32_t* jit_metadata_raw_ptrs(struct jit_metadata* m) { return m->p_jit_ptrs; }

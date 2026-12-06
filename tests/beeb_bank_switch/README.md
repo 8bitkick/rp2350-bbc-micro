@@ -1,0 +1,1 @@
+Run `sh tests/beeb_bank_switch/run.sh` to compare bank invalidation with the reference loop over 1,000 randomized sequences under AddressSanitizer and UndefinedBehaviorSanitizer. It checks the JIT metadata and the order of code patches. The reported timings measure the host metadata loop.

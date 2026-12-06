@@ -52,6 +52,8 @@ enum {
 };
 
 static uint32_t s_fb[k_rows][k_row_words];
+uint32_t *panel_status_buffer(void) { return &s_fb[0][0]; }
+_Static_assert(k_rows >= 240, "status backup must fit framebuffer");
 static const uint16_t *s_row_table[BOARD_DISPLAY_HEIGHT + 1];
 static struct render s_render;
 // A colour code (pixel.h) to the panel's 4-bit code.

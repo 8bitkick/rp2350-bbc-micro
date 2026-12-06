@@ -23,6 +23,11 @@ void machine_key(int code, bool down);
 #else
 #define MACHINE_KEY_IMPL machine_key
 #endif
+#if MACHINE_BEEB
+// Watch the selected BBC touch key without changing physical key ownership.
+void machine_touch_key_begin(int code);
+bool machine_touch_key_scanned(void);
+#endif
 // a key from the USB channel: an SDL scancode (tools/presto.py key)
 void machine_key_sdl(uint32_t scancode, bool down);
 // BREAK

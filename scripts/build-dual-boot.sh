@@ -28,8 +28,10 @@ J=${NINJA_JOBS:+-j$NINJA_JOBS}
 [ -f "$OUT/launcher/build.ninja" ] || cmake -S "$ROOT/src/launcher" -B "$OUT/launcher" -G Ninja -DCMAKE_BUILD_TYPE=Release $SDK_CMAKE_ARGS
 ninja -C "$OUT/launcher" $J
 for m in master beeb; do
+    MACHINE_ARGS=""
+    [ "$m" != beeb ] || MACHINE_ARGS=${BEEB_CMAKE_ARGS:--DBEEBJIT_ADAPTIVE_BANKS=ON -DPRESTO_NULA_DISPLAY_EXPERIMENT=ON}
     # shellcheck disable=SC2086
-    [ -f "$OUT/$m/build.ninja" ] || cmake -S "$ROOT" -B "$OUT/$m" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMACHINE=$m $ARGS $SDK_CMAKE_ARGS
+    cmake -S "$ROOT" -B "$OUT/$m" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMACHINE=$m $ARGS $MACHINE_ARGS $SDK_CMAKE_ARGS
     ninja -C "$OUT/$m" $J
 done
 python3 "$ROOT/tools/dual_boot_uf2.py" "$ROOT/src/launcher/partitions.json" "$OUT/launcher/presto_launcher.uf2" \

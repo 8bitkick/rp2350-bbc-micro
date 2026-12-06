@@ -70,7 +70,7 @@ static const uint8_t glyphs[][7] = {
 };
 #define ROW_BYTES (BOARD_DISPLAY_ROW_WORDS * 4)
 #define BANNER_ROWS 240
-#define BORROW_STATUS_FB PRESTO_BEEBJIT_WIRE
+#define BORROW_STATUS_FB (MACHINE_MASTER || PRESTO_BEEBJIT_WIRE)
 _Static_assert(2 * BANNER_ROWS * ROW_BYTES <= DRIVE_IMAGE_MAX, "banner exceeds upload staging");
 
 static void pixel(uint32_t *fb, int x, int y, unsigned colour) {
@@ -501,10 +501,16 @@ static void status_close(void) {
             board_display_backlight(0);
             memcpy(status_sram, board_psram()+board_psram_size()-BOARD_STATUS_BYTES, BANNER_ROWS*ROW_BYTES);
 #endif
+#if PRESTO_NULA_DISPLAY_EXPERIMENT && MACHINE_BEEB
+            /* Restore RGB format synchronously before publishing RGB rows. */
+            machine_status_framebuffer(false);
+#endif
             board_display_set_rows(emulator_rows);
 #if BORROW_STATUS_FB
             retire_display_table();
+#if !(PRESTO_NULA_DISPLAY_EXPERIMENT && MACHINE_BEEB)
             machine_status_framebuffer(false);
+#endif
             board_display_backlight(255);
 #endif
 #if WITH_SOUND

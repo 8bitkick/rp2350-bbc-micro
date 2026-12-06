@@ -1,4 +1,8 @@
 #if NIMBUS_TEST
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+#include "nula/output.h"
+#endif
+
 #include "controller.h"
 #endif
 /*
@@ -33,6 +37,9 @@
 
 #include "app.h"
 #include "drive.h"
+#include "sd_persist.h"
+#include "disc.h"
+#include "disc_drive.h"
 #include "frontend.h"
 #include "machine_if.h"
 #include "board.h"
@@ -55,6 +62,14 @@ static struct keyboard_struct* s_keyboard;
 static uint32_t s_frames;
 
 /* ---- Keys ---- */
+
+void machine_touch_key_begin(int code) {
+  if (s_keyboard) keyboard_touch_scan_begin(s_keyboard, code);
+}
+bool machine_touch_key_scanned(void) {
+  return s_keyboard && keyboard_touch_scan_seen(s_keyboard);
+}
+
 
 /* BBC matrix code (row << 4 | column) -> beebjit key (0: none). */
 static uint8_t s_matrix_keys[0x80];
@@ -342,6 +357,22 @@ machine_drive_sector(int track, int sector, uint8_t* p_out) {
   return true;
 }
 
+// The Model B writes decoded SSD sectors into its RAM-backed file. Unlike
+// Master, export every sector; the shared SD writer verifies the source image.
+int
+machine_sd_sector(int track, int sector, uint8_t* out) {
+  if (s_drive == NULL || track < 0 || track >= 80 || sector < 0 || sector >= 10)
+    return -1;
+  return machine_drive_sector(track, sector, out) ? 1 : -1;
+}
+
+void
+machine_sd_flush(void) {
+  if (s_bbc == NULL) return;
+  struct disc_struct* disc = disc_drive_get_disc(bbc_get_drive_0(s_bbc));
+  if (disc != NULL) disc_flush_writes(disc);
+}
+
 void
 machine_drive_clean(void) {
 }
@@ -549,6 +580,9 @@ app_frame_beeb(void) {
 
 static void
 reset_hook(void* p, uint32_t flags) {
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+  beeb_nula_reset();
+#endif
   (void) p;
   s_app_io.resets++;
 #if NIMBUS_TEST

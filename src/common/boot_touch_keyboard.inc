@@ -143,7 +143,7 @@ static void touch_key_activate(int code) {
     // Resume before queuing through the web key sequencer, which holds keys for
     // emulated frames and preserves other input owners. No press occurs paused.
     status_close();
-    api_req_t request={.args=command,.from="touchscreen keyboard",.json=true};api_call("keys",&request);
+    api_touch_keys(command);
 }
 static void touch_key_frame(bool tap,unsigned x,unsigned y,uint32_t now) {
     if(tap)for(unsigned i=0;i<touch_key_count;i++) {

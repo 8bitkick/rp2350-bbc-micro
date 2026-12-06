@@ -18,6 +18,31 @@ add_executable(presto_beebjit
         ${CMAKE_CURRENT_LIST_DIR}/beeb_machine.c
         ${CMAKE_CURRENT_LIST_DIR}/romfs.c
         )
+target_compile_definitions(presto_beebjit PRIVATE MACHINE_BEEB=1)
+option(BEEBJIT_ADAPTIVE_BANKS "Avoid repeated compilation of rapidly switched sideways banks" OFF)
+if(BEEBJIT_ADAPTIVE_BANKS)
+  target_compile_definitions(presto_beebjit PRIVATE
+    BEEBJIT_BANK_INTERPRET=1 BEEBJIT_BANK_WRITE_THROUGH=1
+    BEEBJIT_BANK_INTURBO=1 BEEBJIT_INTURBO_SRAM=1
+    BEEBJIT_INTURBO_SRAM_DISPATCH=1 BEEBJIT_HOT_BANK_KEEP_DISPATCH=1)
+endif()
+option(BEEBJIT_BANK_PROFILE "Measure bank-copy and JIT costs (diagnostic build)" OFF)
+if(BEEBJIT_BANK_PROFILE)
+  target_sources(presto_beebjit PRIVATE ${BEEBJIT_SRC}/bank_profile.c)
+  target_compile_definitions(presto_beebjit PRIVATE BEEBJIT_BANK_PROFILE=1)
+endif()
+option(PRESTO_NULA_DISPLAY_EXPERIMENT "Experimental palette-only VideoNuLA output" OFF)
+if(PRESTO_NULA_DISPLAY_EXPERIMENT)
+  target_sources(presto_beebjit PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/nula/indexed_scanline.c
+    ${CMAKE_CURRENT_LIST_DIR}/nula/framebuffer.c
+    ${CMAKE_CURRENT_LIST_DIR}/nula/triple.c
+    ${CMAKE_CURRENT_LIST_DIR}/nula/output.c
+    ${CMAKE_CURRENT_LIST_DIR}/nula/diagnostics.c)
+  target_compile_definitions(presto_beebjit PRIVATE
+    BEEBJIT_NULA_PALETTE_EXPERIMENT=1 BEEBJIT_NULA_INDEXED_EXPERIMENT=1
+    BEEBJIT_NULA_RENDER_BRIDGE=1 PRESTO_NULA_RUNTIME_DIAG=1)
+endif()
 common_setup(presto_beebjit)    # the command layer, the USB channel, the front end, the sound
 board_setup(presto_beebjit)     # the board: panel, PSRAM, SD card, network and web page, LEDs
 
@@ -25,7 +50,7 @@ board_setup(presto_beebjit)     # the board: panel, PSRAM, SD card, network and 
 set(BEEBJIT_EMBED
         roms/os12.rom=${BEEB_ROMS}/os/os12.rom
         roms/basic2.rom=${BEEB_ROMS}/general/basic2.rom
-        roms/dfs09.rom=${BEEB_ROMS}/general/dfs09.rom
+        roms/dfs12.rom=${BEEB_ROMS}/general/dfs12.rom
         )
 # The Graphics Extension ROM (BBC Micro Bot programs mostly assume it) isn't in the repository; if
 # roms/general/gxr.rom is there, it's built in, for snapshots that had it (beeb_machine.c)
@@ -126,6 +151,9 @@ target_compile_definitions(presto_beebjit PRIVATE
         # At most 80 of a disc's tracks (~1 MB) built at a time (disc.c): Bad Apple streams 160
         BEEBJIT_DISC_MAX_TRACKS=80
         BEEBJIT_MALLOC_BIG=beebjit_embedded_malloc_big
+        BEEBJIT_TRY_MALLOC_BIG=beebjit_embedded_try_malloc_big
+        # Give compiler metadata priority over rebuildable clean disc tracks.
+        BEEBJIT_RECLAIM_DISC_CACHE=1
         BOOT_GUARD=1 BOOT_GUARD_KEEP=$<BOOL:${BOOT_GUARD_KEEP}>     # a build that dies at boot reports why over USB (boot_guard.c)
         PICO_PANIC_FUNCTION=boot_guard_panic   # an SDK panic (out of memory, hard_assert) is reported the same way
         BEEBJIT_HEADLESS=1
@@ -172,4 +200,7 @@ pico_set_linker_script(presto_beebjit ${CMAKE_CURRENT_BINARY_DIR}/memmap_presto_
 
 pico_enable_stdio_uart(presto_beebjit 0)
 pico_enable_stdio_usb(presto_beebjit 1)
-pico_add_extra_outputs(presto_beebjit)
+option(PRESTO_BEEBJIT_ELF_ONLY "Link for local audit without packaging firmware" OFF)
+if(NOT PRESTO_BEEBJIT_ELF_ONLY)
+  pico_add_extra_outputs(presto_beebjit)
+endif()

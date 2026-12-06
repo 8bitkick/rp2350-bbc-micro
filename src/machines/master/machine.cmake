@@ -38,7 +38,7 @@ target_compile_options(presto_master PRIVATE -O2 -fwrapv -Wall -Wno-unused-funct
 # core's own hook (MACHINE_SOUND_WRITE, machine_unit.c); made on core 1. -DAMBIENT=ON
 # (board_setup): the LEDs, on core 1 when it's idle (main.c).
 set(VS_RING 8192 CACHE STRING "video stream ring, halfwords (a power of 2): 16 KB; 8 KB slowed Evil Influences 56 -> 51%")
-target_compile_definitions(presto_master PRIVATE NDEBUG=1 VS_RING=${VS_RING}
+target_compile_definitions(presto_master PRIVATE MACHINE_MASTER=1 NDEBUG=1 VS_RING=${VS_RING}
         PRESTO_DISC_STAGE_OFFSET=0) # a disc is expanded into track data as it goes in (master_machine.c)
 target_link_libraries(presto_master PRIVATE pico_stdlib pico_multicore hardware_flash pico_flash)
 # -DHANG_TRAP=ON: a freeze diagnosed (src/common/hang_trap.c): each core sampled 1000 times a second, the

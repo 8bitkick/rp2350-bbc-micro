@@ -9,6 +9,11 @@ struct jit_metadata* jit_metadata_create(void* p_jit_base,
                                          void* p_jit_ptr_no_code,
                                          void* p_jit_ptr_dynamic,
                                          uint32_t* p_jit_ptrs);
+void jit_metadata_invalidate_range(struct jit_metadata* p_metadata,
+                                    uint16_t start, uint32_t len);
+int jit_metadata_page_active(struct jit_metadata*, uint8_t);
+const uint32_t* jit_metadata_raw_ptrs(struct jit_metadata*);
+uint32_t jit_metadata_get_raw_ptr(struct jit_metadata*, uint16_t);
 void jit_metadata_destroy(struct jit_metadata* p_metadata);
 
 void* jit_metadata_get_host_block_address(struct jit_metadata* p_metadata,

@@ -96,6 +96,9 @@ struct disc_struct {
   int is_lazy_building;
   uint32_t num_tracks;
   uint32_t track_clock;
+#if BEEBJIT_RECLAIM_DISC_CACHE
+  struct disc_struct* p_reclaim_next;
+#endif
 #endif
   int is_double_sided;
   uint32_t tracks_used;
@@ -120,10 +123,31 @@ struct disc_struct {
 #ifdef BEEBJIT_MALLOC_BIG
 void* BEEBJIT_MALLOC_BIG(size_t size);
 #endif
+#ifdef BEEBJIT_TRY_MALLOC_BIG
+void* BEEBJIT_TRY_MALLOC_BIG(size_t size);
+#endif
+
+#if BEEBJIT_RECLAIM_DISC_CACHE
+static struct disc_struct* s_reclaim_discs;
+static void
+disc_unlink_reclaim(struct disc_struct* disc) {
+  struct disc_struct** link = &s_reclaim_discs;
+  while (*link && (*link != disc)) {
+    link = &(*link)->p_reclaim_next;
+  }
+  if (*link) {
+    *link = disc->p_reclaim_next;
+  }
+  disc->p_reclaim_next = NULL;
+}
+#endif
 
 static void
 disc_free_tracks(struct disc_struct* p_disc) {
   uint32_t i;
+#if BEEBJIT_RECLAIM_DISC_CACHE
+  disc_unlink_reclaim(p_disc);
+#endif
   p_disc->p_lazy_build_callback = NULL;
   if (p_disc->p_lazy_data != NULL) {
     util_free(p_disc->p_lazy_data);
@@ -636,14 +660,14 @@ disc_flush_writes(struct disc_struct* p_disc) {
  * built again (not written, not being built), or NULL if there's none.
  */
 static struct disc_track*
-disc_reclaim_track(struct disc_struct* p_disc) {
+disc_reclaim_track(struct disc_struct* p_disc, int memory_pressure) {
   uint32_t i;
   int side;
   struct disc_track** pp_oldest = NULL;
   struct disc_track* p_oldest;
 
-  if ((BEEBJIT_DISC_MAX_TRACKS == 0) ||
-      (p_disc->num_tracks < BEEBJIT_DISC_MAX_TRACKS) ||
+  if ((!memory_pressure && ((BEEBJIT_DISC_MAX_TRACKS == 0) ||
+                            (p_disc->num_tracks < BEEBJIT_DISC_MAX_TRACKS))) ||
       (p_disc->p_lazy_build_callback == NULL)) {
     return NULL;
   }
@@ -670,6 +694,28 @@ disc_reclaim_track(struct disc_struct* p_disc) {
   p_disc->num_tracks--;
   return p_oldest;
 }
+
+#if BEEBJIT_RECLAIM_DISC_CACHE
+/* Called only on compiler allocation pressure, on the emulation thread.
+ * Never discard written media or anything used by a nested track build.
+ * Lazy tracks can be rebuilt from their backing image on next access. */
+int
+disc_reclaim_clean_cache(void) {
+  struct disc_struct* disc;
+  for (disc = s_reclaim_discs; disc; disc = disc->p_reclaim_next) {
+    struct disc_track* track;
+    if (disc->is_lazy_building || disc->is_dirty) {
+      continue;
+    }
+    track = disc_reclaim_track(disc, 1);
+    if (track) {
+      util_free(track);
+      return 1;
+    }
+  }
+  return 0;
+}
+#endif
 
 /* A track's first use: build it, around whatever build was in progress. */
 static void
@@ -702,6 +748,11 @@ disc_set_lazy_build(struct disc_struct* p_disc,
   assert(p_disc->p_lazy_data == NULL);
   assert((num_sides >= 1) && (num_sides <= 2));
   assert((num_tracks >= 1) && (num_tracks <= k_ibm_disc_tracks_per_disc));
+#if BEEBJIT_RECLAIM_DISC_CACHE
+  disc_unlink_reclaim(p_disc);
+  p_disc->p_reclaim_next = s_reclaim_discs;
+  s_reclaim_discs = p_disc;
+#endif
   p_disc->p_lazy_build_callback = p_build_callback;
   p_disc->p_lazy_data = p_data;
   disc_set_track_used(p_disc, (num_sides == 2), (num_tracks - 1));
@@ -725,7 +776,18 @@ disc_get_track(struct disc_struct* p_disc, int is_side_upper, uint32_t track) {
     pp_track = &p_disc->lower_side.p_tracks[track];
   }
   if (*pp_track == NULL) {
-    *pp_track = disc_reclaim_track(p_disc);
+    *pp_track = disc_reclaim_track(p_disc, 0);
+#ifdef BEEBJIT_TRY_MALLOC_BIG
+    if (*pp_track == NULL) {
+      *pp_track = BEEBJIT_TRY_MALLOC_BIG(sizeof(struct disc_track));
+      if (*pp_track == NULL) {
+        /* Cached, unmodified tracks can be rebuilt from the SSD. Reuse one
+         * before spilling large track buffers into the CPU's scarce SRAM.
+         * Written tracks and the track currently being built stay intact. */
+        *pp_track = disc_reclaim_track(p_disc, 1);
+      }
+    }
+#endif
     if (*pp_track == NULL) {
 #ifdef BEEBJIT_MALLOC_BIG
       *pp_track = BEEBJIT_MALLOC_BIG(sizeof(struct disc_track));

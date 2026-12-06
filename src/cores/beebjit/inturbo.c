@@ -23,6 +23,13 @@
 #include <stdint.h>
 #include <string.h>
 
+#if BEEBJIT_INTURBO_SRAM
+/* Bounded SRAM cache: no heap allocation and no expansion of PSRAM. */
+uint8_t beebjit_inturbo_sram[64][K_INTURBO_OPCODE_SIZE] __attribute__((aligned(4)));
+uintptr_t beebjit_inturbo_targets[256];
+static const uint8_t s_hot_opcodes[64] = {133,189,105,240,144,221,208,185,173,141,165,176,153,32,157,169,81,96,41,201,237,145,76,138,168,160,229,74,101,48,10,200,16,140,172,170,56,224,232,228,188,197,134,61,136,24,236,132,152,69,233,202,166,162,142,204,38,192,174,44,6,37,205,177};
+#endif
+
 struct inturbo_struct {
   struct cpu_driver driver;
 
@@ -581,6 +588,16 @@ inturbo_fill_tables(struct inturbo_struct* p_inturbo) {
     uint8_t* p_inturbo_opcodes_ptr =
         (p_inturbo_base + (i * K_INTURBO_OPCODE_SIZE));
 
+#if BEEBJIT_INTURBO_SRAM
+    for (unsigned hot = 0; hot < 64; ++hot) {
+      if (s_hot_opcodes[hot] == i) {
+        p_inturbo_opcodes_ptr = beebjit_inturbo_sram[hot];
+        break;
+      }
+    }
+    beebjit_inturbo_targets[i] = (uintptr_t) p_inturbo_opcodes_ptr | 1;
+#endif
+
     /* Render the opcode implementation into a "large" 256 byte buffer.
      * Later, we stuff it into a smaller buffer for compact L1 icache usage
      * (currently 128 bytes bytes). However, some may not fit in the smaller
@@ -743,6 +760,9 @@ inturbo_enter(struct cpu_driver* p_cpu_driver) {
       (void*) (uintptr_t) (K_INTURBO_ADDR +
                            (opcode * K_INTURBO_OPCODE_SIZE));
 
+#if BEEBJIT_INTURBO_SRAM
+  p_start_address = (void*) (beebjit_inturbo_targets[opcode] & ~(uintptr_t) 1);
+#endif
   countdown = timing_get_countdown(p_timing);
 
   /* The memory must be aligned to at least 0x10000 so that our register access
@@ -896,6 +916,10 @@ inturbo_init(struct cpu_driver* p_cpu_driver) {
 
   asm_inturbo_init();
 
+#if BEEBJIT_INTURBO_SRAM_DISPATCH
+  extern void asm_inturbo_sram_dispatch_init(void*);
+  asm_inturbo_sram_dispatch_init(&p_memory_access->bank_hot);
+#endif
   inturbo_fill_tables(p_inturbo);
 
   os_alloc_make_mapping_read_exec(p_inturbo->p_inturbo_base, K_INTURBO_SIZE);

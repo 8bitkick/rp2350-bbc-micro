@@ -178,4 +178,5 @@ void bbc_client_send_message(struct bbc_struct* p_bbc,
 void bbc_client_receive_message(struct bbc_struct* p_bbc,
                                 struct bbc_message* p_out_message);
 
+uint8_t bbc_read_mapped_byte(struct bbc_struct*, uint16_t);
 #endif /* BEEBJIT_BBC_H */

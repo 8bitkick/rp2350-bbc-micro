@@ -1,4 +1,9 @@
+#if BEEBJIT_HOT_BANK_KEEP_DISPATCH && (!BEEBJIT_BANK_INTURBO || !BEEBJIT_BANK_INTERPRET || BEEBJIT_BANK_CACHE)
+#error Hot bank retention requires live bank dispatch without a bank code cache
+#endif
 #include "bbc.h"
+#include "bank_profile.h"
+#include "jit.h"
 
 #include "adc.h"
 #include "bbc_options.h"
@@ -191,6 +196,9 @@ struct bbc_struct {
    * it becomes RAM. Empty banks (NULL) read as zeros.
    */
   uint8_t* p_sideways_banks[k_bbc_num_roms];
+#if BEEBJIT_BANK_WRITE_THROUGH && BEEBJIT_NO_MMU
+  uint8_t* p_sideways_writeback;
+#endif
   uint8_t* p_mem_master;
   uint8_t* p_mem_lynne;
   uint8_t* p_mem_hazel;
@@ -681,8 +689,7 @@ bbc_read_callback(void* p,
        * should only be able to hit with the uncarried address read for
        * something like a page-crossing LDA $BFFF,X
        */
-      uint8_t* p_mem_read = bbc_get_mem_read(p_bbc);
-      ret = p_mem_read[addr];
+      ret = memory_access_read8(&p_bbc->memory_access, addr);
     } else if (addr >= k_addr_shiela) {
       /* We should have every address covered above. */
       assert(0);
@@ -744,8 +751,49 @@ bbc_page_rom(struct bbc_struct* p_bbc,
   uint8_t* p_mem_sideways = (p_bbc->p_mem_raw + k_bbc_sideways_offset);
   intptr_t mem_handle = p_bbc->mem_handle;
 
+#if BEEBJIT_HOT_BANK_KEEP_DISPATCH
+  int was_hot = p_bbc->memory_access.bank_hot;
+#endif
+#if BEEBJIT_BANK_INTERPRET
+  uint64_t now = timing_get_total_timer_ticks(p_bbc->p_timing);
+  struct memory_access* access = &p_bbc->memory_access;
+  if (now - access->bank_window_ticks > 1000000) {
+    access->bank_window_ticks = now;
+    access->bank_switches = 0;
+  }
+  if (now - access->bank_last_switch_ticks > 1000000) access->bank_hot = 0;
+  access->bank_last_switch_ticks = now;
+  if (access->bank_switches < 32) access->bank_switches++;
+  if (access->bank_switches >= 32 && !access->bank_hot) {
+    access->bank_hot = 1;
+    access->bank_hot_entries++;
+  }
+#endif
+#if BEEBJIT_BANK_CACHE
+  jit_bank_save(p_cpu_driver,effective_curr_bank,p_mem_sideways);
+#endif
+#if BEEBJIT_BANK_PROFILE
+  uint64_t copy_start = os_time_get_us();
+#endif
+#if BEEBJIT_BANK_POINTERS
+  /* Deliberately restricted to the C interpreter until all ARM generated
+   * accesses and translation identity have been converted. */
+  assert(!p_bbc->is_master);
+  assert(p_cpu_driver->p_extra->type == k_cpu_mode_interp);
+  p_bbc->memory_access.p_sideways_read = p_sideways_new;
+#if BEEBJIT_BANK_POINTER_TABLE
+  p_bbc->memory_access.read_regions[2] = p_sideways_new ? p_sideways_new : p_mem_sideways;
+#endif
+  return;
+#endif
   /* If current bank is RAM, save it. */
-  if (curr_is_ram) {
+  int save_outgoing = curr_is_ram;
+#if BEEBJIT_BANK_WRITE_THROUGH && BEEBJIT_NO_MMU
+  /* Keep explicit ROM reload/reset semantics; normal Model B stores already
+   * update backing storage, so a normal bank switch needs no outgoing copy. */
+  if (!p_bbc->is_master && !p_bbc->is_romsel_invalidated) save_outgoing = 0;
+#endif
+  if (save_outgoing) {
     (void) memcpy(p_sideways_old, p_mem_sideways, k_bbc_rom_size);
   }
 
@@ -754,6 +802,12 @@ bbc_page_rom(struct bbc_struct* p_bbc,
   } else {
     (void) memset(p_mem_sideways, '\0', k_bbc_rom_size);
   }
+
+#if BEEBJIT_BANK_PROFILE
+  g_beeb_bank_profile.copy_us += os_time_get_us() - copy_start;
+  g_beeb_bank_profile.switches++;
+  g_beeb_bank_profile.copy_bytes += k_bbc_rom_size * (1u + !!save_outgoing);
+#endif
 
   /* The BBC Master mode does not support JIT (so no invalidate required).
    * The BBC Master has all sorts of pageable regions, and the virtual memory
@@ -764,9 +818,18 @@ bbc_page_rom(struct bbc_struct* p_bbc,
     return;
   }
 
+#if BEEBJIT_HOT_BANK_KEEP_DISPATCH
+  /* Both sides of this switch use live opcode dispatch, which embeds no
+   * bank contents. Entry/exit from hot mode and explicit reload/reset still
+   * invalidate. Ordinary writes retain their existing invalidation path. */
+  if (!was_hot || !p_bbc->memory_access.bank_hot || p_bbc->is_romsel_invalidated)
+#endif
   p_cpu_driver->p_funcs->memory_range_invalidate(p_cpu_driver,
                                                  k_bbc_sideways_offset,
                                                  k_bbc_rom_size);
+#if BEEBJIT_BANK_CACHE
+  jit_bank_restore(p_cpu_driver,effective_new_bank,p_mem_sideways);
+#endif
 
 #if BEEBJIT_NO_MMU
   /* Sideways RAM writes go via bbc_write_callback(); no mappings to update. */
@@ -902,6 +965,10 @@ bbc_sideways_select(struct bbc_struct* p_bbc, uint8_t val) {
                  p_sideways_new);
   }
 
+#if BEEBJIT_BANK_WRITE_THROUGH && BEEBJIT_NO_MMU
+  p_bbc->p_sideways_writeback = (!p_bbc->is_master &&
+      p_bbc->is_sideways_ram_bank[effective_new_bank]) ? p_sideways_new : NULL;
+#endif
   p_bbc->is_romsel_invalidated = 0;
 
   if (p_bbc->is_master) {
@@ -1059,7 +1126,17 @@ bbc_write_callback(void* p,
     if ((addr < k_bbc_os_rom_offset) &&
         p_bbc->is_sideways_ram_bank[bbc_get_effective_bank(p_bbc,
                                                            p_bbc->romsel)]) {
+#if BEEBJIT_BANK_POINTERS
+      uint8_t bank = bbc_get_effective_bank(p_bbc, p_bbc->romsel);
+      assert(addr >= k_bbc_sideways_offset);
+      p_bbc->p_sideways_banks[bank][addr - k_bbc_sideways_offset] = val;
+#else
       p_bbc->p_mem_raw[addr] = val;
+#endif
+#if BEEBJIT_BANK_WRITE_THROUGH && BEEBJIT_NO_MMU
+      if (addr >= k_bbc_sideways_offset && p_bbc->p_sideways_writeback)
+        p_bbc->p_sideways_writeback[addr - k_bbc_sideways_offset] = val;
+#endif
     }
     return 0;
   }
@@ -2279,6 +2356,12 @@ bbc_create(int mode,
   }
 
   p_bbc->memory_access.p_mem_read = p_bbc->p_mem_read;
+#if BEEBJIT_BANK_POINTER_TABLE
+  for (unsigned region=0;region<4;region++)
+    p_bbc->memory_access.read_regions[region] = p_bbc->p_mem_read + region*0x4000;
+  /* The unused flat bank window supplies zero bytes for empty ROM slots. */
+  memset(p_bbc->p_mem_read + 0x8000, 0, 0x4000);
+#endif
   p_bbc->memory_access.p_mem_write = p_bbc->p_mem_write;
   p_bbc->memory_access.p_callback_obj = p_bbc;
   p_bbc->memory_access.memory_is_always_ram = bbc_is_always_ram_address;
@@ -2642,6 +2725,11 @@ bbc_power_on_memory_reset(struct bbc_struct* p_bbc) {
     if (!p_bbc->is_sideways_ram_bank[i]) {
       continue;
     }
+#if BEEBJIT_BANK_POINTERS
+    /* The flat implementation copies the old active window back after
+     * clearing backing banks. Preserve that observable reset behaviour. */
+    if (i == bbc_get_effective_bank(p_bbc, p_bbc->romsel)) continue;
+#endif
     (void) memset(p_bbc->p_sideways_banks[i], '\0', k_bbc_rom_size);
   }
 
@@ -2881,6 +2969,13 @@ bbc_memory_write(struct bbc_struct* p_bbc,
    * mapping.
    */
   p_mem_raw[addr_6502] = val;
+#if BEEBJIT_BANK_WRITE_THROUGH && BEEBJIT_NO_MMU
+  if (!p_bbc->is_master && addr_6502 >= k_bbc_sideways_offset &&
+      addr_6502 < k_bbc_os_rom_offset) {
+    if (p_bbc->p_sideways_writeback)
+      p_bbc->p_sideways_writeback[addr_6502 - k_bbc_sideways_offset] = val;
+  }
+#endif
   g_bbc_page_flags[k_bbc_page_flags_dirty] = k_bbc_page_flag_screen;
 
   p_cpu_driver->p_funcs->memory_range_invalidate(p_cpu_driver, addr_6502, 1);
@@ -3476,3 +3571,7 @@ bbc_set_commands(struct bbc_struct* p_bbc, const char* p_commands) {
 }
 
 #include "test-bbc.c"
+
+uint8_t bbc_read_mapped_byte(struct bbc_struct* bbc, uint16_t addr) {
+  return memory_access_read8(&bbc->memory_access, addr);
+}

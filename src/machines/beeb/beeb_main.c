@@ -17,6 +17,10 @@
 #include "os_embedded.h"
 
 #include "bbc.h"
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+#include "nula/output.h"
+#include "nula/diagnostics.h"
+#endif
 #include "cpu_driver.h"
 #include "log.h"
 #include "timing.h"
@@ -87,6 +91,9 @@ uint32_t *machine_status_framebuffer(bool active) {
   // Called at a stopped producer boundary. Sync waits until all queued drawing
   // has completed before the menu borrows the existing SRAM scanlines.
   if (active) beebjit_wire_sync();
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+  if (!beeb_nula_menu(active)) panic("NuLA display ownership transfer failed");
+#endif
   return &s_fb[0][0];
 }
 #endif
@@ -170,6 +177,17 @@ panel_pio_init(void) {
   dma_channel_configure((uint) s_pack_dma, &dc, NULL, &pio0->rxf[s_pack_sm],
                         0, false);
 }
+
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+/* Core 0 calls only after draining the render wire. The final ordinary row
+ * can still be in PIO0 DMA even though its render callback has returned. */
+static void panel_pio_wait(void) {
+  uint32_t start=time_us_32();
+  while(dma_channel_is_busy((uint)s_copy_dma) || dma_channel_is_busy((uint)s_pack_dma)) {
+    if(time_us_32()-start>500){panel_pio_restart();break;}
+  }
+}
+#endif
 
 /* The renderer's row callback (beebjit_panel_row's job), on core 1. */
 /* ---- Frame lock ----
@@ -295,6 +313,15 @@ static void __not_in_flash_func(panel_pio_row)(void* p,
   dma_channel_set_trans_count((uint) s_copy_dma,
                               (k_beebjit_panel_src_width / 8), true);
   p_panel->rows_written++;
+}
+#endif
+
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+#if !PRESTO_BEEBJIT_WIRE || !PRESTO_BEEBJIT_PANEL_PIO
+#error "NuLA experiment requires the render wire and ordinary PIO scaler"
+#endif
+static void panel_nula_row(void* p,uint32_t row,uint32_t* pixels) {
+  if (!beeb_nula_output_row(row,pixels)) panel_pio_row(p,row,pixels);
 }
 #endif
 
@@ -1017,7 +1044,10 @@ run_beebjit(void) {
   (void) memset(&config, '\0', sizeof(config));
   config.p_os_rom = "roms/os12.rom";
   config.p_rom_names[15] = "roms/basic2.rom";
-  config.p_rom_names[14] = "roms/dfs09.rom";
+  /* DFS 0.9 can re-enable IRQs inside its completion NMI, re-entering
+   * Solid Elite's split-screen handler during F0 disc loading. DFS 1.2
+   * avoids the reproduced corruption without changing CPU IRQ semantics. */
+  config.p_rom_names[14] = "roms/dfs12.rom";
   /* 64K of sideways RAM in sockets 4-7, as a RAM board gives a Model B:
    * demos load music and data into it (BEEB-NICCC's music, for one).
    */
@@ -1050,6 +1080,9 @@ run_beebjit(void) {
 #else
   config.p_row_callback = beebjit_panel_row;
 #endif
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+  config.p_row_callback = panel_nula_row;
+#endif
   config.p_row_callback_object = &s_panel;
   config.p_frame_callback = frame_callback;
 
@@ -1063,6 +1096,12 @@ run_beebjit(void) {
   g_beebjit_wire.p_vsync_hook = lock_frame;
 #endif
   p_bbc = beebjit_embedded_create(&config);
+#if PRESTO_NULA_DISPLAY_EXPERIMENT
+  if(p_bbc) {
+    beeb_nula_output_init(bbc_get_render(p_bbc),s_row_table,panel_pio_wait);
+    bbc_set_nula(p_bbc,1);
+  }
+#endif
 #if PRESTO_BEEBJIT_WIRE
   if (p_bbc != NULL) {
     multicore_launch_core1_with_stack(core1_main,
@@ -1093,6 +1132,9 @@ run_beebjit(void) {
 
 int
 main(void) {
+#if PRESTO_NULA_RUNTIME_DIAG
+  beeb_nula_diag_init();
+#endif
   uint32_t i;
 
   boot_guard_begin();   /* reports instead, if the last boot died */

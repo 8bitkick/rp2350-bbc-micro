@@ -1,6 +1,9 @@
 #!/bin/sh
 # Regression checks for the beebjit port, run in a harness build:
 #   src/machines/beeb/harness/tests.sh [a32|qemu|native]   (default a32; run from anywhere)
+# Default: test the release fixture (DFS 1.20 and sideways RAM), with its own
+# reference outputs. BBC_TEST_FIXTURE=legacy selects the original DFS 0.90,
+# no-sideways-RAM references. See the workflow for the pinned legacy ROM.
 # Compares the panel framebuffer (as the Presto would show it) against golden
 # checksums, so rendering changes must give identical pixels, and checks text
 # output: MOS boot, BASIC over RS423, NMOS decimal ADC/SBC edge cases.
@@ -20,6 +23,19 @@ case "$TARGET" in
   *) RUN="$ROOT/build-$TARGET/harness" ;;
 esac
 FAIL=0
+FIXTUREARGS=""
+FIXTURE_KEY=""
+case "${BBC_TEST_FIXTURE:-release}" in
+  release) FIXTURE_KEY="release-" ;;
+  legacy)
+    FIXTUREARGS="-legacy-golden-fixture"
+    if [ ! -f roms/general/dfs09.rom ]; then
+      echo "Legacy test fixture requires roms/general/dfs09.rom" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "Invalid BBC_TEST_FIXTURE" >&2; exit 2 ;;
+esac
 MODEARGS=""
 SUFFIX=""
 if [ "$JIT" = 1 ]; then
@@ -30,14 +46,14 @@ fi
 # A wire build runs a rendered frame in slices (video.c, BEEBJIT_VIDEO_SLICE_LINES), so a frame
 # caught mid-update can differ from the other builds': its goldens are "-wire" entries.
 case "$TARGET$ELF" in *wire*) SUFFIX="$SUFFIX-wire" ;; esac
-run() { $RUN "$@" $MODEARGS; }
+run() { $RUN $FIXTUREARGS "$@" $MODEARGS; }
 
 check_text() { # name expected-substring file
   if grep -qF -- "$2" "$3"; then echo "ok    $1"; else echo "FAIL  $1 (no '$2')"; FAIL=1; fi
 }
 check_frames() { # name output-file: the hash over every frame
   sum=$(grep -a "frame hash" "$2" | sed 's/.*: //')
-  set -- "$1$SUFFIX" "$2"
+  set -- "$FIXTURE_KEY$1$SUFFIX" "$2"
   if [ "$GOLDEN" = update ]; then
     grep -v "^$1-frames " "$GOLD" 2>/dev/null > "$GOLD.new"; echo "$1-frames $sum" >> "$GOLD.new"; mv "$GOLD.new" "$GOLD"
     echo "set   $1 frames $sum"
@@ -46,7 +62,7 @@ check_frames() { # name output-file: the hash over every frame
 }
 check_image() { # name ppm
   sum=$(md5sum "$2" | cut -d' ' -f1)
-  set -- "$1$SUFFIX" "$2"
+  set -- "$FIXTURE_KEY$1$SUFFIX" "$2"
   if [ "$GOLDEN" = update ]; then
     grep -v "^$1 " "$GOLD" 2>/dev/null > "$GOLD.new"; echo "$1 $sum" >> "$GOLD.new"; mv "$GOLD.new" "$GOLD"
     echo "set   $1 $sum"

@@ -46,6 +46,7 @@
 #include "api.h"
 #include "board.h"
 #include "drive.h"
+#include "sd_persist.h"
 #include "boot_guard.h"
 
 #define HOSTNAME "beeb"
@@ -779,6 +780,7 @@ static void act(conn_t *c) {
                 respond_error(c, 400, why);
                 break;
             }
+            if(!sd_persist_sync()){respond_error(c,500,"Plugin installed, but SD save failed; restart cancelled");break;}
             int n = snprintf(j, sizeof j, "{\"installed\":true,\"restart\":true,\"app\":");
             app_json(j + n, sizeof j - (uint32_t) n - 1, false);
             strcat(j, "}");

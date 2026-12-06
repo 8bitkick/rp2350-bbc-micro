@@ -5,6 +5,10 @@
 #include <stdint.h>
 
 struct disc_struct;
+#if BEEBJIT_RECLAIM_DISC_CACHE
+/* Release one rebuildable clean track, if available. Emulation thread only. */
+int disc_reclaim_clean_cache(void);
+#endif
 
 struct bbc_options;
 struct timing_struct;

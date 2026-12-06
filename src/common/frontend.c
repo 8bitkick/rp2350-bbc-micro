@@ -268,8 +268,15 @@ static void frontend_frame_once(void) {
 }
 
 // Pause at the normal emulation boundary while networking/input keep running.
+static uint64_t accounted_pause;
+void frontend_account_pause(uint64_t us) {
+    accounted_pause += us;
+    machine_status_resumed(us);
+}
+
 void frontend_frame(void) {
     uint64_t started = time_us_64();
+    uint64_t previously_accounted = accounted_pause;
     bool paused = false;
     do {
         frontend_frame_once();
@@ -278,5 +285,5 @@ void frontend_frame(void) {
         watchdog_update();
         sleep_ms(20);
     } while (true);
-    if (paused) machine_status_resumed(time_us_64() - started);
+    if (paused) machine_status_resumed(time_us_64() - started - (accounted_pause - previously_accounted));
 }

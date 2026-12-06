@@ -147,7 +147,7 @@ if [ $DO_DEMOS = 1 ]; then
 fi
 
 # ---- The machines' system files (supplied by you, in roms/)
-NEED="os/os12.rom general/basic2.rom general/dfs09.rom"
+NEED="os/os12.rom general/basic2.rom general/dfs12.rom"
 [ $MACH = beeb ] || for r in mos dfs viewsht edit basic4 adfs view terminal; do NEED="$NEED mos3.20/$r.rom"; done
 ROMS_MISSING=""
 for r in $NEED; do [ -f "$ROOT/roms/$r" ] || ROMS_MISSING="$ROMS_MISSING roms/$r"; done

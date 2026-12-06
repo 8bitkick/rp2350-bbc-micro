@@ -18,6 +18,7 @@ function(common_setup TARGET)
             ${COMMON_DIR}/boot_banner.c
             ${COMMON_DIR}/api/api.c
             ${COMMON_DIR}/frontend.c
+            ${COMMON_DIR}/sd_persist.c
             ${COMMON_DIR}/drive.c           # the disc in drive 0, the save disc
             ${COMMON_DIR}/mem.c             # the flash, by the board's layout
             ${COMMON_DIR}/system.c          # both machines in one flash: which boots (docs/dual-boot.md)

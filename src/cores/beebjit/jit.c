@@ -1,3 +1,4 @@
+#include "bank_profile.h"
 #include "jit.h"
 
 #include "bbc_options.h"
@@ -26,6 +27,7 @@
 #include "asm/asm_opcodes.h"
 
 #include <assert.h>
+#include <stddef.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -84,9 +86,30 @@ struct jit_struct {
   const int32_t* p_code_blocks;
   int has_memory_written_callback;
   /* BEEBJIT_JIT_EARLY_RETURN: how the current interpreter run started. */
+#if BEEBJIT_BANK_INTERPRET
+  uint8_t bank_interp_check;
+#endif
   int interp_return_mode;
   uint32_t interp_entry_fires;
+#if BEEBJIT_BANK_CACHE
+  uint8_t* bank_cache;
+  uint32_t bank_cache_length[4];
+  int bank_cache_mode[4];
+  int bank_transition;
+  uint64_t cache_hits, cache_misses, cache_overflows, cache_saved, cache_reused;
+  uint64_t bank_entry_compiles;
+  uint32_t bank_refresh_visits[4];
+  uint32_t bank_index[4][256];
+  unsigned bank_index_count[4];
+  uint32_t scratch_index[256];
+  uint8_t active_bank;
+  uint8_t bank_cache_unavailable;
+#endif
 };
+
+#if BEEBJIT_BANK_CACHE
+static int jit_bank_restore_block(struct jit_struct*, uint16_t addr);
+#endif
 
 /* BEEBJIT_JIT_IO_STAY: JIT code bounces to the interpreter for each hardware
  * register access that isn't an encoded callback. A bounce costs far more
@@ -219,6 +242,25 @@ jit_interp_instruction_callback(void* p,
     return 0;
   }
 
+#if BEEBJIT_BANK_INTERPRET
+  struct memory_access* bank_access = p_jit->driver.p_extra->p_memory_access;
+  if (next_pc >= 0x8000 && next_pc < 0xc000 && bank_access->bank_hot) {
+    /* Check occasionally, keeping timer reads out of the per-instruction path. */
+    if (++p_jit->bank_interp_check ||
+        timing_get_total_timer_ticks(p_jit->driver.p_extra->p_timing) -
+            bank_access->bank_last_switch_ticks <= 1000000) {
+#if BEEBJIT_BANK_INTURBO
+      return 1;
+#else
+      return 0;
+#endif
+    }
+    bank_access->bank_hot = 0;
+    bank_access->bank_cool_entries++;
+    p_jit->driver.p_funcs->memory_range_invalidate(&p_jit->driver, 0x8000, 0x4000);
+    return 1;
+  }
+#endif
 #if BEEBJIT_JIT_EARLY_RETURN
   if (p_jit->interp_return_mode != k_jit_interp_return_block) {
     if ((p_jit->interp_return_mode == k_jit_interp_return_after_one) ||
@@ -362,6 +404,9 @@ jit_destroy(struct cpu_driver* p_cpu_driver) {
       (struct cpu_driver*) p_jit->p_inturbo;
   struct cpu_driver* p_interp_cpu_driver = (struct cpu_driver*) p_jit->p_interp;
 
+#if BEEBJIT_BANK_CACHE
+  util_free(p_jit->bank_cache);
+#endif
   jit_metadata_destroy(p_jit->p_metadata);
   asm_jit_destroy(p_jit->p_asm);
 
@@ -474,12 +519,17 @@ static void
 jit_memory_range_invalidate(struct cpu_driver* p_cpu_driver,
                             uint16_t addr_6502,
                             uint32_t len) {
-  uint32_t i;
+#if BEEBJIT_BANK_PROFILE
+  uint64_t invalidate_start = os_time_get_us();
+#endif
   void* p_block_ptr;
 
   struct jit_struct* p_jit = (struct jit_struct*) p_cpu_driver;
   struct jit_metadata* p_metadata = p_jit->p_metadata;
   uint32_t addr_end_6502 = (addr_6502 + len);
+#if BEEBJIT_BANK_CACHE
+  if (!p_jit->bank_transition) memset(p_jit->bank_cache_length,0,sizeof(p_jit->bank_cache_length));
+#endif
 
   assert(len <= k_6502_addr_space_size);
   assert(addr_end_6502 <= k_6502_addr_space_size);
@@ -499,26 +549,16 @@ jit_memory_range_invalidate(struct cpu_driver* p_cpu_driver,
                              p_block_ptr,
                              (len * K_JIT_BYTES_PER_BYTE));
 
-  for (i = addr_6502; i < addr_end_6502; ++i) {
-    int32_t code_block = jit_metadata_get_code_block(p_metadata, i);
-    /* We assume we're not executing in the middle of a JIT block. Therefore,
-     * we can invalidate the entire range simply by making sure the very
-     * start of every code block is invalidated. This is possible now that
-     * the invalidation pointer is inclusive of any block countdown prefix.
-     */
-    if (code_block == (int32_t) i) {
-      void* p_jit_ptr = jit_metadata_get_host_jit_ptr(p_metadata, i);
-      asm_jit_invalidate_code_at(p_jit_ptr);
-    }
-    if (code_block != -1) {
-      jit_metadata_set_code_block(p_metadata, i, -1);
-    }
-    jit_metadata_make_jit_ptr_no_code(p_metadata, i);
-  }
+  jit_metadata_invalidate_range(p_metadata, addr_6502, len);
 
   asm_jit_finish_code_updates(p_jit->p_asm);
 
   jit_compiler_memory_range_invalidate(p_jit->p_compiler, addr_6502, len);
+#if BEEBJIT_BANK_PROFILE
+  g_beeb_bank_profile.invalidations++;
+  g_beeb_bank_profile.invalidate_bytes += len;
+  g_beeb_bank_profile.invalidate_us += os_time_get_us() - invalidate_start;
+#endif
 }
 
 static char*
@@ -663,6 +703,10 @@ jit_compile(struct jit_struct* p_jit,
             uint8_t* p_host_pc,
             int64_t countdown,
             uint64_t host_flags) {
+#if BEEBJIT_BANK_PROFILE
+  uint64_t compile_start = os_time_get_us();
+  uint64_t nested_invalidation = g_beeb_bank_profile.invalidate_us;
+#endif
   uint32_t bytes_6502_compiled;
   uint16_t addr_6502;
   uint16_t addr_6502_end;
@@ -710,6 +754,13 @@ jit_compile(struct jit_struct* p_jit,
     is_block_continuation = jit_compiler_is_block_continuation(p_compiler,
                                                                addr_6502);
   }
+
+#if BEEBJIT_BANK_CACHE
+  if(!is_invalidation && jit_bank_restore_block(p_jit,addr_6502)) {
+    p_jit->counter_num_compiles--;
+    return countdown;
+  }
+#endif
 
   /* Get the compile bounds. */
   bytes_6502_compiled = jit_compiler_prepare_compile_block(p_compiler,
@@ -801,6 +852,14 @@ jit_compile(struct jit_struct* p_jit,
                timing_get_total_timer_ticks(p_jit->driver.p_extra->p_timing));
   }
 
+#if BEEBJIT_BANK_PROFILE
+  g_beeb_bank_profile.compiles++;
+  g_beeb_bank_profile.compiled_bytes += bytes_6502_compiled;
+  g_beeb_bank_profile.bank_compiles += (addr_6502 >= 0x8000 && addr_6502 < 0xc000);
+  /* Exclude any full-range invalidation triggered by compilation. */
+  g_beeb_bank_profile.compile_us += os_time_get_us() - compile_start -
+    (g_beeb_bank_profile.invalidate_us - nested_invalidation);
+#endif
   return countdown;
 }
 
@@ -1170,3 +1229,249 @@ jit_create(struct cpu_driver_funcs* p_funcs) {
 }
 
 #include "test-jit.c"
+
+#if BEEBJIT_BANK_CACHE
+/* Host prototype. Fixed-capacity slots, no eviction of live execution code.
+ * The snapshot is stored before the ordinary bank invalidation; restore
+ * occurs only after that invalidation and the incoming bytes are in place.
+ */
+/* A nonzero bank pins a single bounded snapshot, without merge scratch. */
+#ifndef BEEBJIT_BANK_CACHE_ONLY_BANK
+#define BEEBJIT_BANK_CACHE_ONLY_BANK 0
+#endif
+#ifndef BEEBJIT_BANK_SLOT_KB
+#define BEEBJIT_BANK_SLOT_KB 96
+#endif
+#ifndef BEEBJIT_BANK_REFRESH_VISITS
+#define BEEBJIT_BANK_REFRESH_VISITS 32
+#endif
+_Static_assert(BEEBJIT_BANK_SLOT_KB >= 16, "Bank snapshot must hold source bytes");
+_Static_assert(BEEBJIT_BANK_REFRESH_VISITS > 0, "Refresh interval must be positive");
+enum { BANK_SLOT_BYTES=BEEBJIT_BANK_SLOT_KB*1024, BANK_BYTES=0x4000 };
+struct bank_cache_record {
+  uint32_t addr, ptr;
+  int32_t block;
+  struct jit_bank_fixup fixup;
+  uint8_t code[K_JIT_BYTES_PER_BYTE];
+};
+void jit_bank_save(struct cpu_driver* driver,uint8_t bank,const uint8_t* memory) {
+  if(driver->p_extra->type != k_cpu_mode_jit)return;
+  struct jit_struct* j=(struct jit_struct*)driver;
+  j->bank_transition=1;
+  if(bank<4 || bank>7 || j->bank_cache_unavailable)return;
+#if BEEBJIT_BANK_CACHE_ONLY_BANK
+  if(bank != BEEBJIT_BANK_CACHE_ONLY_BANK)return;
+  unsigned slot=0;
+#else
+  unsigned slot=bank-4;
+#endif
+  /* Refresh periodically to amortize serialization. Every block is checked
+   * against live instruction bytes at lazy restoration; reusing an older
+   * snapshot can cause a cache miss but cannot bypass those checks. */
+  if(j->bank_cache_length[slot] && (j->counter_num_compiles==j->bank_entry_compiles ||
+      (j->bank_cache_length[slot]>BANK_BYTES && (++j->bank_refresh_visits[slot] % BEEBJIT_BANK_REFRESH_VISITS))) &&
+     j->bank_cache_mode[slot]==jit_compiler_is_compiling_for_code_in_zero_page(j->p_compiler)) {
+    j->cache_reused++;return;
+  }
+#if BEEBJIT_BANK_CACHE_ONLY_BANK
+  uint32_t old_length=0;
+#else
+  uint32_t old_length=j->bank_cache_length[slot];
+#endif
+  unsigned old_count=j->bank_index_count[slot];
+  int old_mode=j->bank_cache_mode[slot];
+  if(old_length) {
+    memcpy(j->bank_cache+4*BANK_SLOT_BYTES,j->bank_cache+slot*BANK_SLOT_BYTES,old_length);
+    memcpy(j->scratch_index,j->bank_index[slot],old_count*sizeof(uint32_t));
+  }
+  j->bank_cache_length[slot]=0;
+  /* Blocks straddling the execution window are deliberately not cached. */
+  int32_t first=jit_metadata_get_code_block(j->p_metadata,0x8000);
+  int32_t last=jit_metadata_get_code_block(j->p_metadata,0xc000);
+  if((first!=-1 && first<0x8000) || (last>=0x8000 && last<0xc000))return;
+  if(j->bank_cache==NULL) {
+#if BEEBJIT_BANK_CACHE_FORCE_ALLOC_FAILURE
+    j->bank_cache=NULL;
+#elif defined(BEEBJIT_TRY_MALLOC_BIG)
+    extern void* BEEBJIT_TRY_MALLOC_BIG(size_t);
+    j->bank_cache=BEEBJIT_TRY_MALLOC_BIG((BEEBJIT_BANK_CACHE_ONLY_BANK ? 1 : 5)*BANK_SLOT_BYTES);
+#else
+#error Bank cache requires an optional allocation hook with no SRAM fallback
+#endif
+    if(!j->bank_cache) { j->bank_cache_unavailable=1;return; }
+  }
+  uint8_t* out=j->bank_cache+slot*BANK_SLOT_BYTES;
+  uint32_t used=BANK_BYTES;
+  unsigned index_count=0;
+  const int32_t* blocks=jit_metadata_get_code_blocks(j->p_metadata);
+  const uint32_t* ptrs=jit_metadata_raw_ptrs(j->p_metadata);
+  const uint8_t* flags=jit_compiler_bank_flags(j->p_compiler);
+  for(uint32_t addr=0x8000;addr<0xc000;addr++) {
+    if(!(addr & 255) && !jit_metadata_page_active(j->p_metadata,addr>>8)) { addr+=255;continue; }
+    struct bank_cache_record record;
+    record.block=blocks[addr];
+    void* ptr=(void*)((uintptr_t)ptrs[addr] | (uintptr_t)j->p_jit_base);
+    if(!(flags[addr] & ~16u) && record.block==-1 && jit_metadata_is_jit_ptr_no_code(j->p_metadata,ptr))continue;
+    jit_compiler_bank_export(j->p_compiler,addr,&record.fixup);
+    record.addr=addr;
+    record.ptr=ptrs[addr];
+    const uint8_t* code=jit_metadata_get_host_block_address(j->p_metadata,addr);
+    unsigned code_len=K_JIT_BYTES_PER_BYTE;
+    uint16_t fill;
+    memcpy(&fill,code+K_JIT_BYTES_PER_BYTE-2,2);
+    while(code_len>=2) { uint16_t word; memcpy(&word,code+code_len-2,2); if(word!=fill)break;code_len-=2; }
+    /* Lossless representation: fixed metadata prefix followed by code.
+     * A repeated trailing halfword (often padding) is stored only once. */
+    uint32_t prefix=offsetof(struct bank_cache_record,code);
+    uint32_t needed=prefix+3+code_len;
+    if(record.block==(int32_t)addr) {
+      if(index_count==256)goto overflow;
+      j->bank_index[slot][index_count++]=used;
+    }
+    if(used+needed>BANK_SLOT_BYTES)goto overflow;
+    memcpy(out+used,&record,prefix);used+=prefix;
+    out[used++]=code_len;
+    memcpy(out+used,&fill,2);used+=2;
+    memcpy(out+used,code,code_len);used+=code_len;
+  }
+  /* Keep old complete blocks which were not needed on this visit. Their
+   * bytes must still match, and no live compiled block may overlap them. */
+  if(old_length && old_mode==jit_compiler_is_compiling_for_code_in_zero_page(j->p_compiler)) {
+    const uint8_t* old=j->bank_cache+4*BANK_SLOT_BYTES;
+    for(unsigned k=0;k<old_count && index_count<256;k++) {
+      uint32_t begin=j->scratch_index[k],end=begin;
+      int32_t owner;memcpy(&owner,old+begin+offsetof(struct bank_cache_record,block),4);
+      int valid=1;
+      do {
+        uint32_t addr;memcpy(&addr,old+end,4);
+        if(blocks[addr]!=-1)valid=0;
+        unsigned rel=addr-0x8000,count=BANK_BYTES-rel;if(count>4)count=4;
+        if(memcmp(old+rel,memory+rel,count))valid=0;
+        end+=offsetof(struct bank_cache_record,code);unsigned n=old[end++];end+=2+n;
+        assert(end<=old_length);
+        if(end==old_length)break;
+        int32_t next;memcpy(&next,old+end+offsetof(struct bank_cache_record,block),4);
+        if(next!=owner)break;
+      }while(1);
+      if(!valid || used+end-begin>BANK_SLOT_BYTES)continue;
+      j->bank_index[slot][index_count++]=used;
+      memcpy(out+used,old+begin,end-begin);used+=end-begin;
+    }
+    /* Snapshot records can be appended; lookup indices stay address-sorted. */
+    for(unsigned k=1;k<index_count;k++) {
+      uint32_t entry=j->bank_index[slot][k],addr;memcpy(&addr,out+entry,4);
+      unsigned pos=k;
+      while(pos) {
+        uint32_t prev;memcpy(&prev,out+j->bank_index[slot][pos-1],4);
+        if(prev<addr)break;
+        j->bank_index[slot][pos]=j->bank_index[slot][pos-1];pos--;
+      }
+      j->bank_index[slot][pos]=entry;
+    }
+  }
+  memcpy(out,memory,BANK_BYTES);
+  j->bank_cache_mode[slot]=jit_compiler_is_compiling_for_code_in_zero_page(j->p_compiler);
+  j->bank_cache_length[slot]=used;
+  j->bank_index_count[slot]=index_count;
+  j->cache_saved++;
+  return;
+overflow:
+  j->cache_overflows++;
+  /* A too-large refresh must not destroy the previous bounded snapshot. */
+  if(old_length) {
+    memcpy(j->bank_cache+slot*BANK_SLOT_BYTES,j->bank_cache+4*BANK_SLOT_BYTES,old_length);
+    memcpy(j->bank_index[slot],j->scratch_index,old_count*sizeof(uint32_t));
+    j->bank_cache_length[slot]=old_length;
+    j->bank_index_count[slot]=old_count;
+    j->bank_cache_mode[slot]=old_mode;
+  }
+}
+void jit_bank_restore(struct cpu_driver* driver,uint8_t bank,const uint8_t* memory) {
+  (void)memory;
+  if(driver->p_extra->type != k_cpu_mode_jit)return;
+  struct jit_struct* j=(struct jit_struct*)driver;
+  j->bank_transition=0;
+  j->active_bank=bank;
+  j->bank_entry_compiles=j->counter_num_compiles;
+}
+static int jit_bank_restore_block(struct jit_struct* j,uint16_t target) {
+  uint8_t bank=j->active_bank;
+  if(bank<4 || bank>7 || target<0x8000 || target>=0xc000)return 0;
+#if BEEBJIT_BANK_CACHE_ONLY_BANK
+  if(bank != BEEBJIT_BANK_CACHE_ONLY_BANK)return 0;
+  unsigned slot=0;
+#else
+  unsigned slot=bank-4;
+#endif
+  uint32_t len=j->bank_cache_length[slot];
+  if(!len){j->cache_misses++;return 0;}
+  if(j->bank_cache_mode[slot]!=jit_compiler_is_compiling_for_code_in_zero_page(j->p_compiler)) {
+    j->bank_cache_length[slot]=0;j->cache_misses++;return 0;
+  }
+  const uint8_t* in=j->bank_cache+slot*BANK_SLOT_BYTES;
+  const uint8_t* memory=j->driver.p_extra->p_memory_access->p_mem_read+0x8000;
+  unsigned lo=0,hi=j->bank_index_count[slot];
+  uint32_t found=0;
+  while(lo<hi) {
+    unsigned mid=(lo+hi)/2;
+    uint32_t addr;memcpy(&addr,in+j->bank_index[slot][mid],4);
+    if(addr==target){found=j->bank_index[slot][mid];break;}
+    if(addr<target)lo=mid+1;else hi=mid;
+  }
+  if(!found){j->cache_misses++;return 0;}
+  {
+    uint32_t off=found;
+    uint32_t group_start=off;
+    int32_t block;
+    memcpy(&block,in+off+offsetof(struct bank_cache_record,block),sizeof(block));
+    int valid=(block==target);
+    /* Validate a complete block before restoring any of it. A write to
+     * one block does not discard the other banks' unchanged translations. */
+    do {
+      uint32_t addr;memcpy(&addr,in+off,4);addr-=0x8000;
+      assert(addr<BANK_BYTES);
+      unsigned count=BANK_BYTES-addr;if(count>4)count=4;
+      if(jit_metadata_get_code_block(j->p_metadata,addr+0x8000)!=-1)valid=0;
+      if(count==4) {
+        uint32_t x,y;memcpy(&x,in+addr,4);memcpy(&y,memory+addr,4);if(x!=y)valid=0;
+      } else if(memcmp(in+addr,memory+addr,count))valid=0;
+      off+=offsetof(struct bank_cache_record,code);
+      unsigned code_len=in[off++];off+=2+code_len;
+      assert(code_len<=K_JIT_BYTES_PER_BYTE && off<=len);
+      if(off==len)break;
+      int32_t next;memcpy(&next,in+off+offsetof(struct bank_cache_record,block),sizeof(next));
+      if(next!=block)break;
+    } while(1);
+    if(!valid){ j->cache_misses++;return 0; }
+  asm_jit_start_code_updates(j->p_asm,jit_metadata_get_host_block_address(j->p_metadata,0x8000),BANK_BYTES*K_JIT_BYTES_PER_BYTE);
+    for(uint32_t pos=group_start;pos<off;) {
+      struct bank_cache_record record;
+      uint32_t prefix=offsetof(struct bank_cache_record,code);
+      memcpy(&record,in+pos,prefix);pos+=prefix;
+      unsigned code_len=in[pos++];
+      uint16_t fill;memcpy(&fill,in+pos,2);pos+=2;
+      uint16_t addr=record.addr;
+      uint8_t* code=jit_metadata_get_host_block_address(j->p_metadata,addr);
+      memcpy(code,in+pos,code_len);pos+=code_len;
+      unsigned tail=code_len;
+      if(tail & 2) { memcpy(code+tail,&fill,2);tail+=2; }
+      uint32_t repeated=(uint32_t)fill | ((uint32_t)fill<<16);
+      for(;tail+4<=K_JIT_BYTES_PER_BYTE;tail+=4)memcpy(code+tail,&repeated,4);
+      if(tail<K_JIT_BYTES_PER_BYTE)memcpy(code+tail,&fill,2);
+      jit_metadata_set_jit_ptr(j->p_metadata,addr,record.ptr);
+      jit_metadata_set_code_block(j->p_metadata,addr,record.block);
+      jit_compiler_bank_import(j->p_compiler,addr,&record.fixup);
+    }
+  }
+  asm_jit_finish_code_updates(j->p_asm);
+  j->cache_hits++;
+  return 1;
+}
+void jit_bank_report(struct cpu_driver* driver) {
+  if(driver->p_extra->type != k_cpu_mode_jit)return;
+  struct jit_struct* j=(struct jit_struct*)driver;
+  printf("bank cache: hits=%"PRIu64" misses=%"PRIu64" overflow=%"PRIu64" saved=%"PRIu64" reused=%"PRIu64" compiles=%"PRIu64" sizes=%u,%u,%u,%u\n",
+      j->cache_hits,j->cache_misses,j->cache_overflows,j->cache_saved,j->cache_reused,j->counter_num_compiles,
+      j->bank_cache_length[0],j->bank_cache_length[1],j->bank_cache_length[2],j->bank_cache_length[3]);
+}
+#endif

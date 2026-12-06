@@ -1,3 +1,10 @@
+#if BEEBJIT_BANK_POINTERS
+#define INTERP_DIRECT_READ8(a) memory_access_read8(p_memory_access, (uint16_t)(a))
+#define INTERP_DIRECT_READ16(a) memory_access_read16(p_memory_access, (uint16_t)(a))
+#else
+#define INTERP_DIRECT_READ8(a) p_mem_read[(a)]
+#define INTERP_DIRECT_READ16(a) (*(uint16_t*)&p_mem_read[(a)])
+#endif
 #include "interp.h"
 
 #include "bbc.h"
@@ -287,12 +294,12 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   countdown = timing_get_countdown(p_timing);
 
 #define INTERP_MODE_ABS_READ(INSTR)                                           \
-  addr = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                        \
   addr <<= 8;                                                                 \
-  addr |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                       \
+  addr |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                       \
   pc += 3;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 4;                                              \
   } else {                                                                    \
@@ -305,12 +312,12 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_65c12_BCD_ABS_READ(INSTR)                                 \
-  addr = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                        \
   addr <<= 8;                                                                 \
-  addr |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                       \
+  addr |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                       \
   pc += 3;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 5;                                              \
   } else {                                                                    \
@@ -328,9 +335,9 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABS_WRITE(INSTR)                                          \
-  addr = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                        \
   addr <<= 8;                                                                 \
-  addr |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                       \
+  addr |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                       \
   pc += 3;                                                                    \
   if (addr < write_callback_from) {                                           \
     INSTR;                                                                    \
@@ -347,12 +354,12 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABS_READ_WRITE(INSTR)                                     \
-  addr = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                        \
   addr <<= 8;                                                                 \
-  addr |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                       \
+  addr |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                       \
   pc += 3;                                                                    \
   if (addr < write_callback_from) {                                           \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     p_mem_write[addr] = v;                                                    \
     INTERP_MARK_DIRTY(addr);                                                  \
@@ -373,14 +380,14 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABr_READ(INSTR, reg_name)                                 \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + reg_name);                                              \
   pc += 3;                                                                    \
   page_crossing = !!((addr_temp >> 8) ^ (addr >> 8));                         \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 4;                                              \
     cycles_this_instruction += page_crossing;                                 \
@@ -405,14 +412,14 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_65c12_BCD_ABr_READ(INSTR, reg_name)                       \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + reg_name);                                              \
   pc += 3;                                                                    \
   page_crossing = !!((addr_temp >> 8) ^ (addr >> 8));                         \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 5;                                              \
     cycles_this_instruction += page_crossing;                                 \
@@ -429,9 +436,9 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABr_WRITE(INSTR, reg_name)                                \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + reg_name);                                              \
   pc += 3;                                                                    \
   if (addr < write_callback_from) {                                           \
@@ -463,9 +470,9 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABr_WRITE_SHr(INSTR, reg_name)                            \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + reg_name);                                              \
   pc += 3;                                                                    \
   if (addr < write_callback_from) {                                           \
@@ -490,13 +497,13 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ABr_READ_WRITE(INSTR, reg_name)                           \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + reg_name);                                              \
   pc += 3;                                                                    \
   if (addr < write_callback_from) {                                           \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     p_mem_write[addr] = v;                                                    \
     INTERP_MARK_DIRTY(addr);                                                  \
@@ -531,14 +538,14 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
 
 /* An optimization on the 65c12 only. */
 #define INTERP_MODE_ABX_READ_WRITE_6_CYC(INSTR)                               \
-  addr_temp = *(uint8_t*) &p_mem_read[(uint16_t) (pc + 2)];                   \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 2));                   \
   addr_temp <<= 8;                                                            \
-  addr_temp |= *(uint8_t*) &p_mem_read[(uint16_t) (pc + 1)];                  \
+  addr_temp |= INTERP_DIRECT_READ8((uint16_t) (pc + 1));                  \
   addr = (addr_temp + x);                                                     \
   pc += 3;                                                                    \
   page_crossing = !!((addr_temp >> 8) ^ (addr >> 8));                         \
   if (addr < write_callback_from) {                                           \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     p_mem_write[addr] = v;                                                    \
     INTERP_MARK_DIRTY(addr);                                                  \
@@ -556,13 +563,13 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDX_READ(INSTR)                                           \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   addr += x;                                                                  \
   addr &= 0xFF;                                                               \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 6;                                              \
   } else {                                                                    \
@@ -575,13 +582,13 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_65c12_BCD_IDX_READ(INSTR)                                 \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   addr += x;                                                                  \
   addr &= 0xFF;                                                               \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 7;                                              \
   } else {                                                                    \
@@ -593,10 +600,10 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDX_WRITE(INSTR)                                          \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   addr += x;                                                                  \
   addr &= 0xFF;                                                               \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
     INSTR;                                                                    \
@@ -613,13 +620,13 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDX_READ_WRITE(INSTR)                                     \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   addr += x;                                                                  \
   addr &= 0xFF;                                                               \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     p_mem_write[addr] = v;                                                    \
     INTERP_MARK_DIRTY(addr);                                                  \
@@ -634,11 +641,11 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ID_READ(INSTR)                                            \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 5;                                              \
   } else {                                                                    \
@@ -651,11 +658,11 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_BCD_ID_READ(INSTR)                                        \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 6;                                              \
   } else {                                                                    \
@@ -667,8 +674,8 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ID_WRITE(INSTR)                                           \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
-  addr = ((p_mem_read[(uint8_t) (addr + 1)] << 8) | p_mem_read[addr]);        \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
+  addr = ((INTERP_DIRECT_READ8((uint8_t) (addr + 1)) << 8) | INTERP_DIRECT_READ8(addr));        \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
     INSTR;                                                                    \
@@ -685,14 +692,14 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDY_READ(INSTR)                                           \
-  addr_temp = p_mem_read[(uint16_t) (pc + 1)];                                \
-  addr_temp = ((p_mem_read[(uint8_t) (addr_temp + 1)] << 8) |                 \
-      p_mem_read[addr_temp]);                                                 \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                \
+  addr_temp = ((INTERP_DIRECT_READ8((uint8_t) (addr_temp + 1)) << 8) |                 \
+      INTERP_DIRECT_READ8(addr_temp));                                                 \
   addr = (addr_temp + y);                                                     \
   page_crossing = !!((addr_temp >> 8) ^ (addr >> 8));                         \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 5;                                              \
     cycles_this_instruction += page_crossing;                                 \
@@ -717,14 +724,14 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_65c12_BCD_IDY_READ(INSTR)                                 \
-  addr_temp = p_mem_read[(uint16_t) (pc + 1)];                                \
-  addr_temp = ((p_mem_read[(uint8_t) (addr_temp + 1)] << 8) |                 \
-      p_mem_read[addr_temp]);                                                 \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                \
+  addr_temp = ((INTERP_DIRECT_READ8((uint8_t) (addr_temp + 1)) << 8) |                 \
+      INTERP_DIRECT_READ8(addr_temp));                                                 \
   addr = (addr_temp + y);                                                     \
   page_crossing = !!((addr_temp >> 8) ^ (addr >> 8));                         \
   pc += 2;                                                                    \
   if (addr < read_callback_from) {                                            \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     cycles_this_instruction = 6;                                              \
     cycles_this_instruction += page_crossing;                                 \
@@ -741,9 +748,9 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDY_WRITE(INSTR)                                          \
-  addr_temp = p_mem_read[(uint16_t) (pc + 1)];                                \
-  addr_temp = ((p_mem_read[(uint8_t) (addr_temp + 1)] << 8) |                 \
-      p_mem_read[addr_temp]);                                                 \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                \
+  addr_temp = ((INTERP_DIRECT_READ8((uint8_t) (addr_temp + 1)) << 8) |                 \
+      INTERP_DIRECT_READ8(addr_temp));                                                 \
   addr = (addr_temp + y);                                                     \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
@@ -767,9 +774,9 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDY_WRITE_AHX(INSTR)                                      \
-  addr_temp = p_mem_read[(uint16_t) (pc + 1)];                                \
-  addr_temp = ((p_mem_read[(uint8_t) (addr_temp + 1)] << 8) |                 \
-      p_mem_read[addr_temp]);                                                 \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                \
+  addr_temp = ((INTERP_DIRECT_READ8((uint8_t) (addr_temp + 1)) << 8) |                 \
+      INTERP_DIRECT_READ8(addr_temp));                                                 \
   addr = (addr_temp + y);                                                     \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
@@ -794,13 +801,13 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_IDY_READ_WRITE(INSTR)                                     \
-  addr_temp = p_mem_read[(uint16_t) (pc + 1)];                                \
-  addr_temp = ((p_mem_read[(uint8_t) (addr_temp + 1)] << 8) |                 \
-      p_mem_read[addr_temp]);                                                 \
+  addr_temp = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                \
+  addr_temp = ((INTERP_DIRECT_READ8((uint8_t) (addr_temp + 1)) << 8) |                 \
+      INTERP_DIRECT_READ8(addr_temp));                                                 \
   addr = (addr_temp + y);                                                     \
   pc += 2;                                                                    \
   if (addr < write_callback_from) {                                           \
-    v = p_mem_read[addr];                                                     \
+    v = INTERP_DIRECT_READ8(addr);                                                     \
     INSTR;                                                                    \
     p_mem_write[addr] = v;                                                    \
     INTERP_MARK_DIRTY(addr);                                                  \
@@ -817,38 +824,38 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   }
 
 #define INTERP_MODE_ZPG_READ(INSTR)                                           \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
-  v = p_mem_read[addr];                                                       \
+  v = INTERP_DIRECT_READ8(addr);                                                       \
   INSTR;                                                                      \
   cycles_this_instruction = 3;
 
 #define INTERP_MODE_ZPG_READ_WRITE(INSTR)                                     \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
-  v = p_mem_read[addr];                                                       \
+  v = INTERP_DIRECT_READ8(addr);                                                       \
   INSTR;                                                                      \
   p_mem_write[addr] = v;                                                      \
   cycles_this_instruction = 5;
 
 #define INTERP_MODE_ZPG_WRITE(INSTR)                                          \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
   INSTR;                                                                      \
   p_mem_write[addr] = v;                                                      \
   cycles_this_instruction = 3;
 
 #define INTERP_MODE_ZPr_READ(INSTR, reg_name)                                 \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
   addr += reg_name;                                                           \
   addr &= 0xFF;                                                               \
-  v = p_mem_read[addr];                                                       \
+  v = INTERP_DIRECT_READ8(addr);                                                       \
   INSTR;                                                                      \
   cycles_this_instruction = 4;
 
 #define INTERP_MODE_ZPr_WRITE(INSTR, reg_name)                                \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
   addr += reg_name;                                                           \
   addr &= 0xFF;                                                               \
@@ -857,11 +864,11 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   cycles_this_instruction = 4;
 
 #define INTERP_MODE_ZPX_READ_WRITE(INSTR)                                     \
-  addr = p_mem_read[(uint16_t) (pc + 1)];                                     \
+  addr = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                     \
   pc += 2;                                                                    \
   addr += x;                                                                  \
   addr &= 0xFF;                                                               \
-  v = p_mem_read[addr];                                                       \
+  v = INTERP_DIRECT_READ8(addr);                                                       \
   INSTR;                                                                      \
   p_mem_write[addr] = v;                                                      \
   cycles_this_instruction = 6;
@@ -871,7 +878,7 @@ interp_check_log_bcd(struct interp_struct* p_interp) {
   zf = (reg_name == 0);
 
 #define INTERP_INSTR_BRANCH(condition)                                        \
-  v = p_mem_read[(uint16_t) (pc + 1)];                                        \
+  v = INTERP_DIRECT_READ8((uint16_t) (pc + 1));                                        \
   cycles_this_instruction = 2;                                                \
   pc += 2;                                                                    \
   if (condition) {                                                            \
@@ -1180,7 +1187,9 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
   int (*memory_write_callback)(void*, uint16_t, uint8_t, uint16_t, int) =
       p_memory_access->memory_write_callback;
   void* p_memory_obj = p_memory_access->p_callback_obj;
+#if !BEEBJIT_BANK_POINTERS
   uint8_t* p_mem_read = p_interp->p_mem_read;
+#endif
   uint8_t* p_mem_write = p_interp->p_mem_write;
   uint8_t* p_stack = (p_mem_write + k_6502_stack_addr);
   volatile int* p_debug_interrupt = p_interp->p_debug_interrupt;
@@ -1264,7 +1273,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       p_stack[s--] = (pc >> 8);
       p_stack[s--] = (pc & 0xFF);
       p_stack[s--] = v;
-      pc = (p_mem_read[addr] | (p_mem_read[(uint16_t) (addr + 1)] << 8));
+      pc = (INTERP_DIRECT_READ8(addr) | (INTERP_DIRECT_READ8((uint16_t) (addr + 1)) << 8));
       intf = 1;
       do_irq = 0;
       cycles_this_instruction = 4;
@@ -1318,7 +1327,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 3;
       break;
     case 0x09: /* ORA imm */
-      a |= p_mem_read[pc + 1];
+      a |= INTERP_DIRECT_READ8(pc + 1);
       INTERP_LOAD_NZ_FLAGS(a);
       pc += 2;
       cycles_this_instruction = 2;
@@ -1335,7 +1344,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         a &= v;
         INTERP_LOAD_NZ_FLAGS(a);
         cf = nf;
@@ -1464,11 +1473,11 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
        * which means it can actuall self-modify.
        * See: https://www.stardot.org.uk/forums/viewtopic.php?t=27208
        */
-      addr = p_mem_read[pc + 1];
+      addr = INTERP_DIRECT_READ8(pc + 1);
       addr_temp = (pc + 2);
       p_stack[s--] = (addr_temp >> 8);
       p_stack[s--] = (addr_temp & 0xFF);
-      addr |= (p_mem_read[pc + 2] << 8);
+      addr |= (INTERP_DIRECT_READ8(pc + 2) << 8);
       pc = addr;
       cycles_this_instruction = 6;
       break;
@@ -1520,7 +1529,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       INTERP_TIMING_ADVANCE(2);
       goto check_irq;
     case 0x29: /* AND imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       a &= v;
       INTERP_LOAD_NZ_FLAGS(a);
       pc += 2;
@@ -1538,7 +1547,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         a &= v;
         INTERP_LOAD_NZ_FLAGS(a);
         cf = nf;
@@ -1713,7 +1722,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 3;
       break;
     case 0x49: /* EOR imm */
-      a ^= p_mem_read[pc + 1];
+      a ^= INTERP_DIRECT_READ8(pc + 1);
       INTERP_LOAD_NZ_FLAGS(a);
       pc += 2;
       cycles_this_instruction = 2;
@@ -1730,7 +1739,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         a &= v;
         cf = (a & 0x01);
         a >>= 1;
@@ -1740,7 +1749,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       }
       break;
     case 0x4C: /* JMP abs */
-      pc = *(uint16_t*) &p_mem_read[pc + 1];
+      pc = INTERP_DIRECT_READ16(pc + 1);
       cycles_this_instruction = 3;
       break;
     case 0x4D: /* EOR abs */
@@ -1926,7 +1935,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 4;
       break;
     case 0x69: /* ADC imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       pc += 2;
       cycles_this_instruction = 2;
       if (df) {
@@ -1950,22 +1959,22 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         INTERP_INSTR_ARR();
         pc += 2;
         cycles_this_instruction = 2;
       }
       break;
     case 0x6C: /* JMP ind */
-      addr = *(uint16_t*) &p_mem_read[pc + 1];
+      addr = INTERP_DIRECT_READ16(pc + 1);
       if (is_65c12) {
-        pc = *(uint16_t*) &p_mem_read[addr];
+        pc = INTERP_DIRECT_READ16(addr);
         cycles_this_instruction = 6;
       } else {
         addr_temp = ((addr + 1) & 0xFF);
         addr_temp |= (addr & 0xFF00);
-        pc = p_mem_read[addr];
-        pc |= (p_mem_read[addr_temp] << 8);
+        pc = INTERP_DIRECT_READ8(addr);
+        pc |= (INTERP_DIRECT_READ8(addr_temp) << 8);
         cycles_this_instruction = 5;
       }
       break;
@@ -2094,9 +2103,9 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       break;
     case 0x7C: /* NOP abx */ /* Undocumented. */ /* JMP iax */
       if (is_65c12) {
-        addr = *(uint16_t*) &p_mem_read[pc + 1];
+        addr = INTERP_DIRECT_READ16(pc + 1);
         addr += x;
-        pc = *(uint16_t*) &p_mem_read[addr];
+        pc = INTERP_DIRECT_READ16(addr);
         cycles_this_instruction = 6;
       } else {
         INTERP_MODE_ABr_READ(INTERP_INSTR_NOP(), x);
@@ -2178,7 +2187,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       break;
     case 0x89: /* NOP imm */ /* Undocumented. */ /* BIT imm */
       if (is_65c12) {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         INTERP_INSTR_BIT();
         pc += 2;
         cycles_this_instruction = 2;
@@ -2199,7 +2208,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         cycles_this_instruction = 1;
       } else {
         /* Battle Tank hit this! */
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         /* EMU NOTE: Using 0xEE for the magic constant as per jsbeeb and b-em,
          * but on a Model B issue 3, I'm seeing the instability; magic constant
          * is usually 0xE8 but sometimes 0x68.
@@ -2314,7 +2323,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       }
       break;
     case 0xA0: /* LDY imm */
-      y = p_mem_read[pc + 1];
+      y = INTERP_DIRECT_READ8(pc + 1);
       INTERP_LOAD_NZ_FLAGS(y);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2323,7 +2332,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       INTERP_MODE_IDX_READ(INTERP_INSTR_LDA());
       break;
     case 0xA2: /* LDX imm */
-      x = p_mem_read[pc + 1];
+      x = INTERP_DIRECT_READ8(pc + 1);
       INTERP_LOAD_NZ_FLAGS(x);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2360,7 +2369,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 2;
       break;
     case 0xA9: /* LDA imm */
-      a = p_mem_read[pc + 1];
+      a = INTERP_DIRECT_READ8(pc + 1);
       INTERP_LOAD_NZ_FLAGS(a);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2377,7 +2386,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         cycles_this_instruction = 1;
       } else {
         /* Dune Rider hit this! */
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         /* EMU NOTE: Not mixing in the 0xEE magic constant as per jsbeeb and
          * b-em, because the Model B issue 3 I have seems to do a plain AND with
          * no shenanigans or variance.
@@ -2482,7 +2491,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       }
       break;
     case 0xC0: /* CPY imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       INTERP_INSTR_CMP(y);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2522,7 +2531,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 2;
       break;
     case 0xC9: /* CMP imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       INTERP_INSTR_CMP(a);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2538,7 +2547,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         x = (a & x);
         cf = (x >= v);
         x = (x - v);
@@ -2648,7 +2657,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       }
       break;
     case 0xE0: /* CPX imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       INTERP_INSTR_CMP(x);
       pc += 2;
       cycles_this_instruction = 2;
@@ -2703,7 +2712,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
       cycles_this_instruction = 2;
       break;
     case 0xE9: /* SBC imm */
-      v = p_mem_read[pc + 1];
+      v = INTERP_DIRECT_READ8(pc + 1);
       pc += 2;
       cycles_this_instruction = 2;
       if (df) {
@@ -2724,7 +2733,7 @@ interp_enter_with_countdown(struct interp_struct* p_interp,
         pc++;
         cycles_this_instruction = 1;
       } else {
-        v = p_mem_read[pc + 1];
+        v = INTERP_DIRECT_READ8(pc + 1);
         pc += 2;
         cycles_this_instruction = 2;
         if (df) {
@@ -2888,7 +2897,7 @@ do_special_checks:
       /* No countdown expired or other special situation, just fetch the next
        * opcode without drama.
        */
-      opcode = p_mem_read[pc];
+      opcode = INTERP_DIRECT_READ8(pc);
       continue;
     }
 
@@ -3053,7 +3062,7 @@ check_irq:
       /* TODO: opcode fetch doesn't consider hardware register access,
        * i.e. JMP $FE6A will have incorrect timings.
        */
-      opcode = p_mem_read[pc];
+      opcode = INTERP_DIRECT_READ8(pc);
     }
 
     /* The debug callout fires before the next instruction executes. */

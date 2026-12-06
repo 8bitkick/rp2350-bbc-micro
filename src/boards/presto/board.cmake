@@ -40,6 +40,13 @@ function(board_setup TARGET)
             ${BOARD_DIR}/presto_net.c       # WiFi, the HTTP server for /api/<name> and the page
             )
     pico_generate_pio_header(${TARGET} ${BOARD_DIR}/st7701_parallel.pio)
+    if(PRESTO_NULA_DISPLAY_EXPERIMENT)
+        if(NOT MACHINE STREQUAL "beeb")
+            message(FATAL_ERROR "NuLA display experiment is BBC-only")
+        endif()
+        target_compile_definitions(${TARGET} PRIVATE PRESTO_NULA_DISPLAY_EXPERIMENT=1)
+        pico_generate_pio_header(${TARGET} ${BOARD_DIR}/st7701_nula_rgb565.pio)
+    endif()
     pico_generate_pio_header(${TARGET} ${BOARD_DIR}/st7701_timing.pio)
     target_include_directories(${TARGET} PRIVATE ${BOARD_DIR} ${BOARD_DIR}/fatfs)
     target_compile_definitions(${TARGET} PRIVATE
